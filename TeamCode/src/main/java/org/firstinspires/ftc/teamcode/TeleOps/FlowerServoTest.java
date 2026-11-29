@@ -21,8 +21,8 @@ import com.qualcomm.robotcore.hardware.Servo;
 @TeleOp(name = "Flower Servo Test", group = "Test")
 public class FlowerServoTest extends OpMode {
 
-    private static final String FLOWER_A_NAME = "linkageright"; // FORWARD
-    private static final String FLOWER_B_NAME = "linkageleft";  // REVERSED
+    private static final String FLOWER_A_NAME = "kicker"; // FORWARD
+
     private static final double FLOWER_DOWN = 0.4;
     private static final double FLOWER_UP = 0.4;
 
@@ -30,23 +30,23 @@ public class FlowerServoTest extends OpMode {
     private static final double FINE_STEP = 0.01; // per dpad right/left press
 
     private Servo flowerA;
-    private Servo flowerB;
+
     private double position = FLOWER_DOWN;
     private boolean lastUp, lastDown, lastRight, lastLeft;
 
     private void apply() {
         position = Math.max(0.0, Math.min(1.0, position));
         flowerA.setPosition(position);
-        flowerB.setPosition(position);
+
     }
 
     @Override
     public void init() {
         flowerA = hardwareMap.get(Servo.class, FLOWER_A_NAME);
-        flowerB = hardwareMap.get(Servo.class, FLOWER_B_NAME);
+
 
         flowerA.setDirection(Servo.Direction.FORWARD);
-        flowerB.setDirection(Servo.Direction.REVERSE);
+
 
         position = FLOWER_DOWN;
         apply();

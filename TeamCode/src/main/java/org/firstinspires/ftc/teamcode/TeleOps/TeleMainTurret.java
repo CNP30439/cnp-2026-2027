@@ -26,7 +26,6 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 //       4. DONE        : tracking the goal starts.
 //   * Sensor never hit within HOME_TIMEOUT_S -> INIT zero is kept, goes to SERVO_DOWN.
 //   * L2 kill switch during homing -> homing aborts, servo DOWN, turret unpowered.
-//   * The kicker never fires while homing.
 //
 // BASE TURRET TUNING ORDER (one change per test):
 //   0. Checks: battery 12.5-13 V, 180 deg by hand reads 180.0 in INIT, homing shows DONE.
@@ -39,18 +38,8 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 //
 //   * GAMEPAD 1 LEFT TRIGGER (L2) = TURRET KILL SWITCH. Press to cut ALL turret power, press again
 //     to bring it back. (Motor is in BRAKE, so it resists turning by hand while killed.)
-//   * GAMEPAD 1 RIGHT TRIGGER (R2, hold) = AUTO-DRIVE TO THE SHOOTING ZONE, only while the turret is
-//     "off" (L2 kill switch ON, or right bumper aim OFF). Logic copied from AutoShootDodgeRange:
-//       - drives to the nearest legal point in the shooting zone (SHOOT_DISTANCE from the goal),
-//         turning so the BACK of the robot (turret at zero) faces the goal
-//       - routes around the two structures (KEEP_OUT_ZONES) with one smooth path
-//       - then HOLDS the pose while R2 stays held, re-aims, and once the aim is locked it
-//         AUTO-SHOOTS exactly like gamepad 2 R2 (shooter must already be on: gamepad 2 dpad up)
-//       - the turret is LOCKED at zero (powered hold) the whole time R2 is held
-//       - release R2 (or turn the turret back on) = driver control again
-//     NOT COPIED: the Limelight pose reset (this robot has no Limelight in its config).
-//   * SHOOT GATE: the kicker only fires once the turret is within SHOOT_READY_DEG of its target
-//     (checked while tracking or auto-driving). Set SHOOT_READY_DEG to 180 to turn the gate off.
+//   * KICKER: DOWN (0.550) until R2. Each R2 press: wait 250 ms, UP (0.850) for 50 ms, back DOWN.
+//     It is on a timer only: it does NOT wait for the turret, the flywheel or homing.
 //
 // HARDWARE (names must match the Robot Configuration)
 //   fl, fr, bl, br (Pedro Constants) | ls shooter | li, ri intake (ri REVERSED)
@@ -62,21 +51,38 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 // GAMEPAD 1 (driver)
 //   left stick = drive/strafe, right stick X = rotate
 //   B (press)            = switch preset 0 <-> 1 (changes goal + reset pose)
-//   X (press)            = reset pose to the preset's start pose (ignored while auto-driving)
+//   X (press)            = reset pose to the preset's start pose
 //   right bumper (press) = TURRET AIM ON / OFF (OFF parks turret at zero)
 //   L2 (press)           = TURRET KILL SWITCH (cuts all turret power, press again to restore)
-//   R2 (hold)            = auto-drive to shooting zone + hold + auto-shoot (turret must be off)
 //
 // GAMEPAD 2 (operator)
 //   dpad up      = shooter on / off
-//   dpad left / right = shooter velocity -/+ 50 ticks/sec (starts at SHOOTER_START_VELOCITY)
+//   dpad left / right = shooter trim -/+ 25 ticks/sec on top of the distance speed (SHOT_SPEEDS)
 //   A / B        = intake in / out (hold)
 //   Y            = toggle flower up / down
-//   R2 (hold)    = SHOOT: intake IN, blocker OPEN, kicker fires after KICK_DELAY_MS
-//                  AND the turret is on target. Release: kicker back to BASE, blocker CLOSED.
-//   NOTE: R2 does not spin the shooter up. Turn it on with dpad up first.
+//   R2 (hold)    = SHOOT: blocker OPENS and the intake feeds once the flywheel is within
+//                  FlywheelController.READY_TPS of its target. If a shot drops the flywheel more than
+//                  FEED_PAUSE_TPS below target, the intake pauses until it is back within READY_TPS.
+//                  Release: blocker CLOSED. Kicker: 250 ms after the press, UP 50 ms, then DOWN.
+//   NOTE: R2 does not spin the shooter up. Turn it on with dpad up first (R2 waits while it is off).
 //
-// GAME RAMP: from PLAY the commanded shooter velocity creeps up by GAME_RAMP_EXTRA over GAME_RAMP_SECS.
+// FLYWHEEL: FlywheelController (kS + kV feedforward in VOLTS + kP), tuned with "Test: Shooter Tuner".
+// The hub's built-in velocity PIDF is no longer used. The old GAME RAMP (+25 ticks/s over the match) is
+// removed: nothing recorded why it was there, and the new kP holds the target several times tighter than
+// the old hub P against slow drift. Shots fall short late in a match -> check the "Shooter ... err" telemetry.
+// The real wheel speed at the same target can differ from the old code: re-check where shots land.
+//
+// SHOT SPEED FROM DISTANCE: flywheel target = SHOT_SPEEDS(distance from the TURRET to the goal) + operator trim.
+// Drive closer or farther and the speed follows by itself. TO FILL IN THE TABLE (tune the flywheel first,
+// battery 13.8 V or more):
+//   1. Park on a spot, shooter ON, wait for (READY) in "Shooter".
+//   2. Dpad left/right until it scores. Find the slowest and the fastest speed that still make 4 of 5 balls.
+//      Set the trim so "Shooter set velocity" is the MIDDLE of those two (the most forgiving speed).
+//   3. Copy "Table row here" into SHOT_SPEEDS.
+//   Do it for the preset spot, the farthest corner and the closest spot you shoot from. Then try a spot in
+//   between: fewer than 4 of 5 go in -> give that spot its own row too.
+//   4. Rebuild (the trim starts at 0 again) and check every spot. Then one corner on a battery around 12.8 V:
+//      short only there = the flywheel is not holding its speed, the table is fine.
 //
 // SIDE AIM CORRECTION (turret tracking only, preset 0/1):
 //   One table per alliance + preset: RED0/RED1/BLUE0/BLUE1_AIM_ZONES (in the "Turret tuning" section).
@@ -86,33 +92,22 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 
 import com.pedropathing.api.PoseFactory;
 import com.pedropathing.follower.Follower;
-import com.pedropathing.ivy.Scheduler;
 import com.pedropathing.math.Pose;
-import com.pedropathing.paths.Path;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
-import com.qualcomm.robotcore.hardware.PIDFCoefficients;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.TouchSensor;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.teamcode.Prism.GoBildaPrismDriver;
+import org.firstinspires.ftc.teamcode.TurretCodes.FlywheelController;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-
-import static com.pedropathing.api.Paths.curve;
-import static com.pedropathing.api.Paths.line;
-import static com.pedropathing.api.Paths.path;
-import static com.pedropathing.ivy.Scheduler.schedule;
-import static com.pedropathing.ivy.pedro.PedroCommands.follow;
-import static com.pedropathing.ivy.pedro.PedroCommands.hold;
+import java.util.Arrays;
 
 @TeleOp(name = "TeleMain😎", group = "TeleOp")
 public class TeleMainTurret extends OpMode {
@@ -134,62 +129,6 @@ public class TeleMainTurret extends OpMode {
     // ── Drive ────────────────────────────────────────────────────────────────
     private Follower follower;
     private static final double DRIVE_DEADZONE = 0.05;
-
-    // ── Auto-drive to the shooting zone (gamepad 1 R2, turret off) ──────────
-    private enum AlignState { MANUAL, ALIGNING, ARRIVED }
-
-    // The robot may shoot from anywhere inside these bounds (R2 drives to the nearest point inside them).
-    private static final double PRESET0_MAX_Y = 25;   // preset 0: y must be under this
-    private static final double PRESET1_MIN_Y = 116;  // preset 1: y must be over this
-    private static final double RED_X_MIN = 25, RED_X_MAX = 85;
-    private static final double BLUE_X_MIN = 50, BLUE_X_MAX = 119;
-    private static final double ZONE_MARGIN = 1.0;    // aim this far INSIDE the bounds
-    private static final double WALL_MARGIN = 8.0;    // robot center stays this far from field edge
-
-    // Distance from the goal the robot tries to stop at (the distance the shot is tuned for).
-    // Set to 0 to go back to "nearest point in zone".
-    private static final double SHOOT_DISTANCE = 41.0;
-    // Gap from robot center to where balls leave (shooter is on the back). 0 = measure from the center.
-    private static final double SHOOTER_OFFSET_IN = 0.0;
-
-    // Turn-in-place arrival tolerances (when already inside the zone).
-    private static final double HEADING_TOL_RAD = Math.toRadians(3);
-    private static final double POSITION_TOL_IN = 1.5;
-
-    // Aim check before auto-shoot (measured from where the robot IS, not where it was told to stop).
-    private static final double AIM_OK_RAD = Math.toRadians(1.0);   // start shooting when aim error is under this
-    private static final double AIM_LOST_RAD = Math.toRadians(1.5); // pause shooting if it gets worse than this
-    private static final double AIM_LATE_RAD = Math.toRadians(1.5); // after AIM_LATE_MS, accept this instead
-    private static final double AIM_LATE_MS = 1500;
-    private static final double REAIM_RAD = Math.toRadians(0.3);    // re-aim the hold heading when it is off by this
-    private static final double REAIM_EVERY_MS = 50;
-
-    private AlignState alignState = AlignState.MANUAL;
-    private boolean alignWasHeld = false;
-    private boolean alignStarted = false; // follower became busy after scheduling (stops a false ARRIVED)
-    private boolean turnOnly = false;
-    private boolean aimLocked = false;
-    private final ElapsedTime arrivedTimer = new ElapsedTime();
-    private final ElapsedTime reaimTimer = new ElapsedTime();
-    private Pose alignTarget = p.of(0, 0, 0);
-
-    // ── Structure dodging ────────────────────────────────────────────────────
-    // Two structures to avoid, each { minX, minY, maxX, maxY } in field inches.
-    // A rectangle left as {0,0,0,0} is ignored.
-    public static final double[][] KEEP_OUT_ZONES = {
-            {45, 50, 49, 91}, // STRUCTURE 1
-            {91, 50, 96, 91}  // STRUCTURE 2
-    };
-    // The robot pose is its CENTER, so it must stay at least this far from a structure's edge.
-    private static final double ROBOT_MARGIN = 7.0;
-    // Blocked straight line -> one continuous rounded path (lines + curves) around the structures.
-    private static final double CORNER_RADIUS = 10.0;
-    private static final int CURVE_SAMPLES = 20; // per segment
-    private static final double PAD_STEP = 1.5;
-    private static final int PAD_TRIES = 10;
-    private static final double FIELD_MIN = 0;
-    private static final double FIELD_MAX = 144;
-    private int routeCorners = 0; // detour guide points in the current route (0 = straight)
 
     // ── Turret tuning ────────────────────────────────────────────────────────
     private static final String TURRET_MOTOR = "turret";
@@ -276,7 +215,7 @@ public class TeleMainTurret extends OpMode {
     // Still shakes -> raise HOLD_ENTER_DEG to 0.7. Settles too far off -> lower it to 0.3.
     private static final double HOLD_ENTER_RAD = Math.toRadians(0.5);
     private static final double HOLD_EXIT_RAD = SHOOT_READY_RAD;
-    // While SHOOTING (gamepad 2 R2 or auto-shoot) the hold lets the turret be knocked this far before
+    // While SHOOTING (gamepad 2 R2) the hold lets the turret be knocked this far before
     // it corrects, and the breakaway kick is off. Still shakes while shooting -> raise to 3.0.
     // Balls drift off target during a burst -> lower to 1.5.
     private static final double SHOOT_HOLD_EXIT_RAD = Math.toRadians(2.0);
@@ -355,18 +294,17 @@ public class TeleMainTurret extends OpMode {
     // Within this many inches of the goal center the trim blends smoothly from left to right (no jump).
     private static final double TRIM_BLEND_IN = 12.0;
 
-    // ── Voltage compensation (turret, homing, shooter) ───────────────────────
+    // ── Voltage compensation (turret, homing) ────────────────────────────────
     // Standard compensation: power x (NOMINAL_VOLTAGE / battery). Nominal is 14.0 V (not the usual 12.0)
     // because this robot was tuned on a 14 V battery. Below 14 V power goes up, above 14 V it goes down.
     //   Turret + homing: motor power x scale (capped at 1.0).
-    //   Shooter: its PIDF F (feedforward) x scale, so setVelocity holds the same speed on a low battery.
+    //   Shooter: FlywheelController divides its volts by batteryVolts itself (no nominal needed).
     private static final double NOMINAL_VOLTAGE = 14.0;
     private static final double VOLT_READ_MS = 250;   // read the battery this often (each read costs loop time)
     private static final double VOLT_FILTER = 0.2;    // 0..1 smoothing, so current spikes don't jerk the scale
     private final ElapsedTime voltTimer = new ElapsedTime();
     private double batteryVolts = NOMINAL_VOLTAGE;
     private double voltScale = 1.0;
-    private double shooterFScale = -1; // scale last sent to the shooter PIDF (-1 = never sent)
 
     // ── Turret state ─────────────────────────────────────────────────────────
     private DcMotorEx turret;
@@ -419,28 +357,45 @@ public class TeleMainTurret extends OpMode {
 
     // ── Shooter ──────────────────────────────────────────────────────────────
     private DcMotorEx leftShooter; // single shooter motor "ls"
-    private static final double SHOOTER_P = 1.5;
-    private static final double SHOOTER_F_LEFT = 13.0149;
-    private static final double SHOOTER_START_VELOCITY = 1200; // preset the shooter starts at
-    private double shooterTarget = SHOOTER_START_VELOCITY;
-    private static final double VELOCITY_STEP = 50;
+    private FlywheelController flywheel; // gains (kS, kV, kP) live in FlywheelController.java
+    private static final double SHOOTER_START_VELOCITY = 1200; // ticks/s at the preset spot
+    // SHOT SPEED TABLE: { inches from the TURRET to the goal, ticks/s }. How to fill it in: see the header.
+    // Between two rows the speed is a straight line (that line is the "scale"). Nearer than the nearest row or
+    // farther than the farthest row = that row's speed, it never guesses past what was measured.
+    // Row order does not matter. One row = the same speed everywhere (how the robot was before this table).
+    private static final double[][] SHOT_SPEEDS = {
+            { 39.5, SHOOTER_START_VELOCITY },  // preset spot: 41 in from the robot center = 39.5 from the turret
+            // { 55.0, 1380 },                 // EXAMPLE ONLY, not measured: farthest corner
+    };
+    static { Arrays.sort(SHOT_SPEEDS, (a, b) -> Double.compare(a[0], b[0])); }
+    // Robot on the far side of the goal (preset 0: y above goal y, preset 1: y below goal y) = no real
+    // shooting spot there, so no distance increase: the speed is the table's speed at this distance.
+    private static final double PRESET_SHOT_DIST_IN = 39.5;
+    private double shooterTrim = 0; // operator trim on top of the table, ticks/s
+    private static final double VELOCITY_STEP = 25; // trim per dpad press
     private static final double VELOCITY_MIN = 0;
     private boolean shooterOn = false;
+    // During a burst: flywheel this far UNDER target -> intake pauses until it is back within READY_TPS.
+    // The tuner's "Last ball" dip is ONE ball. Set this a bit above it: the feed keeps going through a
+    // single-ball dip and pauses when balls stack up. Lower it toward READY_TPS so every ball leaves at
+    // full speed (slower bursts). Never below READY_TPS. 99999 = never pause.
+    private static final double FEED_PAUSE_TPS = 50;
+    private boolean feeding = false;      // intake pushing balls into the flywheel right now
+    private boolean burstStarted = false; // flywheel was ready at least once during this R2 hold
 
-    // Game-long ramp: 0 -> GAME_RAMP_EXTRA over GAME_RAMP_SECS from PLAY, then holds.
-    private static final double GAME_RAMP_SECS = 120;
-    private static final double GAME_RAMP_EXTRA = 25;
     private final ElapsedTime gameTimer = new ElapsedTime();
 
     // ── Intake ───────────────────────────────────────────────────────────────
     private DcMotorEx leftIntake, rightIntake;
     private static final double INTAKE_POWER = 1.0;
+    private static final double INTAKE_SHOOT_POWER = 0.8; // while shooting: slower = more time between balls
+    private double burstWorstDrop = 0; // biggest "under target" during the last burst, ticks/s (telemetry)
 
     // ── Flower ───────────────────────────────────────────────────────────────
     private Servo flowerA, flowerB;
     private static final String FLOWER_A_NAME = "linkageright"; // FORWARD
     private static final String FLOWER_B_NAME = "linkageleft";  // REVERSED
-    private static final double FLOWER_DOWN = 0.12;
+    private static final double FLOWER_DOWN = 0.13;
     private static final double FLOWER_UP = 0.68;
     private boolean flowerUp = false;
 
@@ -449,10 +404,13 @@ public class TeleMainTurret extends OpMode {
     private static final double BLOCKER_CLOSED = 1.0;
     private static final double BLOCKER_OPEN = 0.6;
 
-    //    private Servo kicker;
-//    private static final double KICKER_BASE = 0.5;
-//    private static final double KICKER_KICK = 0.8;
-    private static final long KICK_DELAY_MS = 500;
+    // KICKER: DOWN at all times. One kick per R2 press: KICK_DELAY_MS after R2 goes down it goes UP,
+    // KICK_UP_MS later back DOWN. Release and press R2 again for another kick.
+    private Servo kicker;
+    private static final double KICKER_DOWN = 0.550;
+    private static final double KICKER_UP = 0.850;
+    private static final long KICK_DELAY_MS = 250;
+    private static final long KICK_UP_MS = 50;
     private final ElapsedTime kickTimer = new ElapsedTime();
     private boolean lastShooting = false;
 
@@ -503,11 +461,6 @@ public class TeleMainTurret extends OpMode {
             if (rightIn >= z[0] && rightIn < z[1]) return i;
         }
         return -1;
-    }
-
-    /** "Turret off" = kill switch on, or aim switched off. Only then may R2 auto-drive. */
-    private boolean turretOff() {
-        return turretKilled || !aimOn;
     }
 
     private static double wrap(double a) {
@@ -566,13 +519,36 @@ public class TeleMainTurret extends OpMode {
         return turret.getCurrentPosition() - homeRawTicks;
     }
 
+    /** Field position of the turret pivot, {x, y} inches. */
+    private static double[] turretPivot(Pose pose) {
+        double h = pose.heading();
+        return new double[]{
+                pose.x() + PIVOT_X_IN * Math.cos(h) - PIVOT_Y_IN * Math.sin(h),
+                pose.y() + PIVOT_X_IN * Math.sin(h) + PIVOT_Y_IN * Math.cos(h)};
+    }
+
     /** Turret angle (rad, turret frame) that points the shooter from this pose at point (gx, gy). Trim not included. */
     private double wantedTurretAngle(Pose pose, double gx, double gy) {
-        double h = pose.heading();
-        double px = pose.x() + PIVOT_X_IN * Math.cos(h) - PIVOT_Y_IN * Math.sin(h);
-        double py = pose.y() + PIVOT_X_IN * Math.sin(h) + PIVOT_Y_IN * Math.cos(h);
-        double fieldAngle = Math.atan2(gy - py, gx - px);
-        return wrap(fieldAngle - h - TURRET_ZERO_OFFSET_RAD);
+        double[] pivot = turretPivot(pose);
+        double fieldAngle = Math.atan2(gy - pivot[1], gx - pivot[0]);
+        return wrap(fieldAngle - pose.heading() - TURRET_ZERO_OFFSET_RAD);
+    }
+
+    /** Distance from the turret to the goal, inches. Uses the turret's own spot, so robot heading does not skew it. */
+    private static double shotDistIn(Pose pose, double[] goalXY) {
+        double[] pivot = turretPivot(pose);
+        return Math.hypot(goalXY[0] - pivot[0], goalXY[1] - pivot[1]);
+    }
+
+    /** Flywheel speed for this distance: straight line between the rows around it, end rows held outside them. */
+    private static double speedAt(double[][] rows, double distIn) {
+        if (rows.length == 0) return SHOOTER_START_VELOCITY; // every row commented out
+        if (distIn <= rows[0][0]) return rows[0][1];
+        for (int i = 1; i < rows.length; i++) {
+            double[] a = rows[i - 1], b = rows[i];
+            if (distIn <= b[0]) return a[1] + (distIn - a[0]) / (b[0] - a[0]) * (b[1] - a[1]);
+        }
+        return rows[rows.length - 1][1];
     }
 
     /**
@@ -614,13 +590,6 @@ public class TeleMainTurret extends OpMode {
         if (v <= 0) return; // no reading: keep last value
         batteryVolts = force ? v : batteryVolts + VOLT_FILTER * (v - batteryVolts);
         voltScale = NOMINAL_VOLTAGE / batteryVolts;
-
-        // Shooter feedforward. Only resend when it changed by more than 0.5% (each send costs loop time).
-        if (shooterFScale < 0 || Math.abs(voltScale - shooterFScale) > 0.005) {
-            leftShooter.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER,
-                    new PIDFCoefficients(SHOOTER_P, 0, 0, SHOOTER_F_LEFT * voltScale));
-            shooterFScale = voltScale;
-        }
     }
 
     /** Motor power with voltage compensation, capped at +-1.0. */
@@ -692,387 +661,14 @@ public class TeleMainTurret extends OpMode {
     }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // Shooting-zone helpers (from AutoShootDodgeRange)
-    // ═════════════════════════════════════════════════════════════════════════
-
-    /** Heading (radians) that points the back of the robot (turret at zero) at the goal from (x, y). */
-    private double headingToGoal(double x, double y) {
-        double[] g = goal();
-        return Math.atan2(g[1] - y, g[0] - x) + TURRET_ZERO_OFFSET_RAD;
-    }
-
-    /**
-     * Fastest legal shooting pose: the point inside the shooting zone nearest to the robot right now,
-     * with the heading that lines the back of the robot up on the goal.
-     */
-    private Pose computeShootPose() {
-        Pose cur = follower.pose();
-        double xMin = alliance == Alliance.RED ? RED_X_MIN : BLUE_X_MIN;
-        double xMax = alliance == Alliance.RED ? RED_X_MAX : BLUE_X_MAX;
-        double x = clamp(cur.x(), xMin + ZONE_MARGIN, xMax - ZONE_MARGIN);
-        double yLo = (presetIndex == 0) ? FIELD_MIN + WALL_MARGIN : PRESET1_MIN_Y + ZONE_MARGIN;
-        double yHi = (presetIndex == 0) ? PRESET0_MAX_Y - ZONE_MARGIN : FIELD_MAX - WALL_MARGIN;
-        double y = clamp(cur.y(), yLo, yHi); // fallback: nearest point in the zone
-
-        // Back off to SHOOT_DISTANCE from the goal (keeping the same x) if that is possible.
-        double[] g = goal();
-        double dx = x - g[0];
-        double centerDist = SHOOT_DISTANCE + SHOOTER_OFFSET_IN;
-        if (centerDist > Math.abs(dx)) {
-            double dy = Math.sqrt(centerDist * centerDist - dx * dx);
-            double idealY = (presetIndex == 0) ? g[1] - dy : g[1] + dy;
-            y = clamp(idealY, yLo, yHi);
-        }
-        return p.of(x, y, Math.toDegrees(headingToGoal(x, y)));
-    }
-
-    /** Aim error (radians) from the robot's CURRENT position: + = shot too far left. */
-    private double aimErrorRad() {
-        Pose now = follower.pose();
-        return angleDiff(now.heading(), headingToGoal(now.x(), now.y()));
-    }
-
-    private void enterArrived() {
-        alignState = AlignState.ARRIVED;
-        aimLocked = false;
-        arrivedTimer.reset();
-        reaimTimer.reset();
-    }
-
-    /** True only in MANUAL. While ALIGNING the path runs; while ARRIVED Pedro holds the target. */
-    private boolean driverHasControl() {
-        return alignState == AlignState.MANUAL;
-    }
-
-    /**
-     * Gamepad 1 R2 (hold, turret off) = auto-drive to the shooting zone.
-     * MANUAL   — driver (plain stick drive)
-     * ALIGNING — path is running
-     * ARRIVED  — path done; Pedro HOLDS the target while R2 stays held, re-aims, then aim-lock gates shooting.
-     */
-    private void updateAlign() {
-        boolean alignHeld = gamepad1.right_trigger > TRIGGER_THRESHOLD && turretOff();
-        boolean rising = alignHeld && !alignWasHeld;
-        alignWasHeld = alignHeld;
-
-        switch (alignState) {
-
-            case MANUAL:
-                if (rising) {
-                    alignTarget = computeShootPose();
-                    Pose now = follower.pose();
-                    turnOnly = Math.hypot(alignTarget.x() - now.x(), alignTarget.y() - now.y()) < 0.75;
-                    if (turnOnly) {
-                        schedule(hold(follower, alignTarget)); // already in the zone: hold and rotate onto the goal
-                    } else {
-                        scheduleRoute(alignTarget);
-                    }
-                    alignStarted = false;
-                    alignState = AlignState.ALIGNING;
-                }
-                break;
-
-            case ALIGNING:
-                if (!alignHeld) {
-                    Scheduler.reset(); // clears ALL scheduled commands
-                    alignState = AlignState.MANUAL;
-                } else if (turnOnly) {
-                    Pose now = follower.pose();
-                    boolean headingOk = Math.abs(angleDiff(now.heading(), alignTarget.heading())) < HEADING_TOL_RAD;
-                    boolean posOk = Math.hypot(alignTarget.x() - now.x(), alignTarget.y() - now.y()) < POSITION_TOL_IN;
-                    if (headingOk && posOk) enterArrived(); // hold already scheduled
-                } else if (follower.isBusy()) {
-                    alignStarted = true; // path is genuinely running
-                } else if (alignStarted) {
-                    schedule(hold(follower, alignTarget)); // reached the target: now hold it
-                    enterArrived();
-                }
-                // !started and !busy: command queued, not started yet. Wait.
-                break;
-
-            case ARRIVED:
-                if (!alignHeld) {
-                    Scheduler.reset(); // stops the hold
-                    alignState = AlignState.MANUAL;
-                    aimLocked = false;
-                    break;
-                }
-
-                // Re-aim from where the robot actually is (it may have stopped a little off, or been pushed).
-                Pose now = follower.pose();
-                double want = headingToGoal(now.x(), now.y());
-                if (Math.abs(angleDiff(want, alignTarget.heading())) > REAIM_RAD
-                        && reaimTimer.milliseconds() > REAIM_EVERY_MS) {
-                    alignTarget = p.of(alignTarget.x(), alignTarget.y(), Math.toDegrees(want));
-                    Scheduler.reset();
-                    schedule(hold(follower, alignTarget));
-                    reaimTimer.reset();
-                }
-                // Only shoot while really aimed. Pauses (and the kick delay restarts) if bumped off aim.
-                double aimErr = Math.abs(aimErrorRad());
-                double okTol = arrivedTimer.milliseconds() > AIM_LATE_MS ? AIM_LATE_RAD : AIM_OK_RAD;
-                if (!aimLocked && aimErr < okTol) aimLocked = true;
-                else if (aimLocked && aimErr > Math.max(AIM_LOST_RAD, okTol)) aimLocked = false;
-                break;
-        }
-    }
-
-    /** Straight line from the robot's current pose to the given target (heading turns as it drives). */
-    private Path pathTo(Pose target) {
-        Pose currentPose = follower.pose();
-        return line(currentPose, target).linear(currentPose, target);
-    }
-
-    /** Schedules the drive to the target: straight if clear, else one rounded path around the structures. */
-    private void scheduleRoute(Pose target) {
-        Pose start = follower.pose();
-        routeCorners = 0;
-        if (isBlocked(start.x(), start.y(), target.x(), target.y())) {
-            Path route = buildCurvedPath(start, target);
-            if (route != null) {
-                schedule(follow(follower, route));
-                return;
-            }
-        }
-        schedule(follow(follower, pathTo(target))); // clear, or no safe route: straight
-    }
-
-    /**
-     * Builds the dodge path: lines joined by quadratic-Bezier rounded corners, with the heading turning
-     * steadily from the current heading to the target's. Returns null if no safe route exists.
-     */
-    private Path buildCurvedPath(Pose start, Pose target) {
-        double pad = ROBOT_MARGIN + CORNER_RADIUS * 0.5; // rounding cuts in by at most ~R/2
-        for (int attempt = 0; attempt < PAD_TRIES; attempt++, pad += PAD_STEP) {
-            List<double[]> corners = findCorners(start, target, pad);
-            if (corners == null || corners.isEmpty()) return null;
-
-            List<double[]> pts = new ArrayList<>();
-            pts.add(new double[]{start.x(), start.y()});
-            pts.addAll(corners);
-            pts.add(new double[]{target.x(), target.y()});
-
-            List<double[][]> segs = roundedSegments(pts);
-            if (!segmentsClear(segs, start, target)) continue; // cut too close: widen, retry
-
-            // Heading: spread the turn along the path in proportion to distance.
-            double h0 = start.heading();
-            double delta = Math.atan2(Math.sin(target.heading() - h0), Math.cos(target.heading() - h0));
-            double total = 0;
-            for (double[][] sg : segs) total += controlLength(sg);
-
-            List<Path> parts = new ArrayList<>();
-            double run = 0;
-            for (double[][] sg : segs) {
-                double len = controlLength(sg);
-                double hA = h0 + delta * (run / total);
-                double hB = h0 + delta * ((run + len) / total);
-                run += len;
-
-                Pose a = p.of(sg[0][0], sg[0][1], Math.toDegrees(hA));
-                Pose b = p.of(sg[sg.length - 1][0], sg[sg.length - 1][1], Math.toDegrees(hB));
-                if (sg.length == 2) {
-                    parts.add(line(a, b).linear(a, b));
-                } else {
-                    Pose m = p.of(sg[1][0], sg[1][1], Math.toDegrees(hA)); // corner = control point
-                    parts.add(curve(a, m, b).linear(a, b));
-                }
-            }
-            routeCorners = corners.size();
-            return path(parts.toArray(new Path[0]));
-        }
-        return null;
-    }
-
-    /** Polyline start -> corners -> target as segments: straight runs (2 pts) and rounded corners (3 pts). */
-    private List<double[][]> roundedSegments(List<double[]> pts) {
-        List<double[][]> out = new ArrayList<>();
-        double[] cur = pts.get(0);
-        for (int k = 1; k < pts.size() - 1; k++) {
-            double[] a = pts.get(k - 1), c = pts.get(k), b = pts.get(k + 1);
-            double lenIn = Math.hypot(c[0] - a[0], c[1] - a[1]);
-            double lenOut = Math.hypot(b[0] - c[0], b[1] - c[1]);
-            double rIn = Math.min(CORNER_RADIUS, lenIn / 2);
-            double rOut = Math.min(CORNER_RADIUS, lenOut / 2);
-            double[] entry = {c[0] - (c[0] - a[0]) / lenIn * rIn, c[1] - (c[1] - a[1]) / lenIn * rIn};
-            double[] exit = {c[0] + (b[0] - c[0]) / lenOut * rOut, c[1] + (b[1] - c[1]) / lenOut * rOut};
-            if (Math.hypot(entry[0] - cur[0], entry[1] - cur[1]) > 0.01) {
-                out.add(new double[][]{cur, entry});
-            }
-            out.add(new double[][]{entry, c, exit});
-            cur = exit;
-        }
-        out.add(new double[][]{cur, pts.get(pts.size() - 1)});
-        return out;
-    }
-
-    private static double controlLength(double[][] sg) {
-        double len = 0;
-        for (int i = 1; i < sg.length; i++) {
-            len += Math.hypot(sg[i][0] - sg[i - 1][0], sg[i][1] - sg[i - 1][1]);
-        }
-        return len;
-    }
-
-    /**
-     * Picks which padded zone corners the robot wraps around, in order. Visibility graph over start,
-     * target and every usable corner, shortest path by Dijkstra. Returns null if no route exists.
-     */
-    private List<double[]> findCorners(Pose start, Pose target, double pad) {
-        List<double[]> nodes = new ArrayList<>();
-        nodes.add(new double[]{start.x(), start.y()});
-        nodes.add(new double[]{target.x(), target.y()});
-        for (double[] z : KEEP_OUT_ZONES) {
-            if (!active(z)) continue;
-            double[][] corners = {
-                    {z[0] - pad, z[1] - pad},
-                    {z[2] + pad, z[1] - pad},
-                    {z[2] + pad, z[3] + pad},
-                    {z[0] - pad, z[3] + pad}
-            };
-            for (double[] c : corners) {
-                boolean onField = c[0] >= FIELD_MIN && c[0] <= FIELD_MAX
-                        && c[1] >= FIELD_MIN && c[1] <= FIELD_MAX;
-                if (onField && !insideAnyZone(c[0], c[1])) nodes.add(c);
-            }
-        }
-
-        int n = nodes.size();
-        double[] dist = new double[n];
-        int[] prev = new int[n];
-        boolean[] done = new boolean[n];
-        java.util.Arrays.fill(dist, Double.MAX_VALUE);
-        java.util.Arrays.fill(prev, -1);
-        dist[0] = 0;
-        for (int iter = 0; iter < n; iter++) {
-            int u = -1;
-            for (int i = 0; i < n; i++) {
-                if (!done[i] && dist[i] < Double.MAX_VALUE && (u == -1 || dist[i] < dist[u])) u = i;
-            }
-            if (u == -1) break;
-            done[u] = true;
-            for (int v = 0; v < n; v++) {
-                if (done[v]) continue;
-                double[] a = nodes.get(u), b = nodes.get(v);
-                if (isBlocked(a[0], a[1], b[0], b[1])) continue;
-                double d = dist[u] + Math.hypot(b[0] - a[0], b[1] - a[1]);
-                if (d < dist[v]) { dist[v] = d; prev[v] = u; }
-            }
-        }
-        if (dist[1] == Double.MAX_VALUE) return null;
-
-        List<Integer> chain = new ArrayList<>();
-        for (int at = 1; at != -1; at = prev[at]) chain.add(at);
-        Collections.reverse(chain); // 0 (start) ... 1 (target)
-        List<double[]> out = new ArrayList<>();
-        for (int i = 1; i < chain.size() - 1; i++) out.add(nodes.get(chain.get(i)));
-        return out;
-    }
-
-    /** Samples every path segment and checks it never comes within ROBOT_MARGIN of a structure. */
-    private boolean segmentsClear(List<double[][]> segs, Pose start, Pose target) {
-        final double eps = 0.01;
-        for (double[][] sg : segs) {
-            for (int i = 0; i <= CURVE_SAMPLES; i++) {
-                double[] pt = bezierPoint(sg, (double) i / CURVE_SAMPLES);
-                for (double[] z : KEEP_OUT_ZONES) {
-                    if (!active(z)) continue;
-                    double x0 = z[0] - ROBOT_MARGIN + eps, y0 = z[1] - ROBOT_MARGIN + eps;
-                    double x1 = z[2] + ROBOT_MARGIN - eps, y1 = z[3] + ROBOT_MARGIN - eps;
-                    if (inside(start.x(), start.y(), x0, y0, x1, y1)
-                            || inside(target.x(), target.y(), x0, y0, x1, y1)) continue;
-                    if (inside(pt[0], pt[1], x0, y0, x1, y1)) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /** Point on a Bezier segment (2 or 3 control points) at t in [0,1], by de Casteljau. */
-    private static double[] bezierPoint(double[][] ctrl, double t) {
-        int n = ctrl.length;
-        double[] x = new double[n], y = new double[n];
-        for (int i = 0; i < n; i++) { x[i] = ctrl[i][0]; y[i] = ctrl[i][1]; }
-        for (int k = n - 1; k > 0; k--) {
-            for (int i = 0; i < k; i++) {
-                x[i] = (1 - t) * x[i] + t * x[i + 1];
-                y[i] = (1 - t) * y[i] + t * y[i + 1];
-            }
-        }
-        return new double[]{x[0], y[0]};
-    }
-
-    /** True if the segment a-b passes through any padded keep-out zone. */
-    private boolean isBlocked(double ax, double ay, double bx, double by) {
-        final double eps = 0.01; // so points exactly on a padded edge count as outside
-        for (double[] z : KEEP_OUT_ZONES) {
-            if (!active(z)) continue;
-            double x0 = z[0] - ROBOT_MARGIN + eps, y0 = z[1] - ROBOT_MARGIN + eps;
-            double x1 = z[2] + ROBOT_MARGIN - eps, y1 = z[3] + ROBOT_MARGIN - eps;
-            // If an end is already inside this zone, don't let that zone block the leg (or we could never leave).
-            if (inside(ax, ay, x0, y0, x1, y1) || inside(bx, by, x0, y0, x1, y1)) continue;
-            if (segmentHitsRect(ax, ay, bx, by, x0, y0, x1, y1)) return true;
-        }
-        return false;
-    }
-
-    private boolean insideAnyZone(double x, double y) {
-        final double eps = 0.01;
-        for (double[] z : KEEP_OUT_ZONES) {
-            if (!active(z)) continue;
-            if (inside(x, y, z[0] - ROBOT_MARGIN + eps, z[1] - ROBOT_MARGIN + eps,
-                    z[2] + ROBOT_MARGIN - eps, z[3] + ROBOT_MARGIN - eps)) return true;
-        }
-        return false;
-    }
-
-    /** A zone left as {0,0,0,0} is a placeholder and is ignored. */
-    private static boolean active(double[] z) {
-        return !(z[0] == 0 && z[1] == 0 && z[2] == 0 && z[3] == 0);
-    }
-
-    private static boolean inside(double x, double y, double x0, double y0, double x1, double y1) {
-        return x > x0 && x < x1 && y > y0 && y < y1;
-    }
-
-    /** Liang–Barsky segment vs. axis-aligned rectangle test. */
-    private static boolean segmentHitsRect(double ax, double ay, double bx, double by,
-                                           double x0, double y0, double x1, double y1) {
-        double t0 = 0, t1 = 1;
-        double dx = bx - ax, dy = by - ay;
-        double[] pp = {-dx, dx, -dy, dy};
-        double[] qq = {ax - x0, x1 - ax, ay - y0, y1 - ay};
-        for (int i = 0; i < 4; i++) {
-            if (pp[i] == 0) {
-                if (qq[i] < 0) return false;
-            } else {
-                double t = qq[i] / pp[i];
-                if (pp[i] < 0) {
-                    if (t > t1) return false;
-                    if (t > t0) t0 = t;
-                } else {
-                    if (t < t0) return false;
-                    if (t < t1) t1 = t;
-                }
-            }
-        }
-        return true;
-    }
-
-    // ═════════════════════════════════════════════════════════════════════════
     // init
     // ═════════════════════════════════════════════════════════════════════════
     @Override
     public void init() {
-        Scheduler.reset();
         follower = Constants.create(hardwareMap);
         alliance = Alliance.RED;
         presetIndex = 0;
         follower.setPose(resetPose());
-        alignTarget = resetPose();
-        alignState = AlignState.MANUAL;
-        alignWasHeld = false;
-        alignStarted = false;
 
         prism = hardwareMap.get(GoBildaPrismDriver.class, "prism");
         prism.loadAnimationsFromArtboard(GoBildaPrismDriver.Artboard.ARTBOARD_0);
@@ -1088,10 +684,7 @@ public class TeleMainTurret extends OpMode {
 
         leftShooter = hardwareMap.get(DcMotorEx.class, "ls");
         leftShooter.setDirection(DcMotorSimple.Direction.FORWARD);
-        leftShooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
-        leftShooter.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-        leftShooter.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER,
-                new PIDFCoefficients(SHOOTER_P, 0, 0, SHOOTER_F_LEFT));
+        flywheel = new FlywheelController(leftShooter); // RUN_WITHOUT_ENCODER + FLOAT, power 0
 
         leftIntake = hardwareMap.get(DcMotorEx.class, "li");
         rightIntake = hardwareMap.get(DcMotorEx.class, "ri");
@@ -1112,8 +705,8 @@ public class TeleMainTurret extends OpMode {
         blocker = hardwareMap.get(Servo.class, "blocker");
         blocker.setPosition(BLOCKER_CLOSED);
 
-//        kicker = hardwareMap.get(Servo.class, "kicker");
-//        kicker.setPosition(KICKER_BASE);
+        kicker = hardwareMap.get(Servo.class, "kicker");
+        kicker.setPosition(KICKER_DOWN);
 
         homeServo = hardwareMap.get(Servo.class, HOME_SERVO_NAME);
         homeTouch = hardwareMap.get(TouchSensor.class, HOME_TOUCH_NAME);
@@ -1146,7 +739,6 @@ public class TeleMainTurret extends OpMode {
     @Override
     public void start() {
         follower.setPose(resetPose());
-        alignTarget = resetPose();
         lastWanted = wantedTurretAngle(follower.pose(), goal()[0], goal()[1]);
         lastTarget = turretAngleRad();
         errInt = 0;
@@ -1173,23 +765,17 @@ public class TeleMainTurret extends OpMode {
         boolean b = gamepad1.b, x1 = gamepad1.x, rb1 = gamepad1.right_bumper;
         boolean l2 = gamepad1.left_trigger > TRIGGER_THRESHOLD;
         if (b && !lastB) presetIndex = 1 - presetIndex;
-        if (x1 && !lastX1 && driverHasControl()) follower.setPose(resetPose());
+        if (x1 && !lastX1) follower.setPose(resetPose());
         if (rb1 && !lastRB1) aimOn = !aimOn;
         if (l2 && !lastL2) turretKilled = !turretKilled; // L2 = turret kill switch
         lastB = b; lastX1 = x1; lastRB1 = rb1; lastL2 = l2;
 
-        // ── Auto-drive to shooting zone (gamepad 1 R2, turret off) ────────
-        updateAlign();
-
         // ── Drive ────────────────────────────────────────────────────────
         // Pedro: +lateral = left, +turn = CCW. Sticks are + to the right, so negate.
-        if (driverHasControl()) {
-            follower.manual(deadzone(-gamepad1.left_stick_y),
-                    -deadzone(gamepad1.left_stick_x),
-                    -deadzone(gamepad1.right_stick_x));
-        }
+        follower.manual(deadzone(-gamepad1.left_stick_y),
+                -deadzone(gamepad1.left_stick_x),
+                -deadzone(gamepad1.right_stick_x));
         follower.update();
-        Scheduler.execute();
 
         // ── Turret ───────────────────────────────────────────────────────
         Pose pose = follower.pose();
@@ -1213,16 +799,15 @@ public class TeleMainTurret extends OpMode {
         double t = clamp((rightIn + TRIM_BLEND_IN) / (2 * TRIM_BLEND_IN), 0, 1); // 0 = left, 1 = right
         sideOffset += Math.toRadians(trim[0] + t * (trim[1] - trim[0]));
 
-        // tracking = turret follows the goal. Otherwise it is held at zero (parked / locked for auto-drive),
-        // or, if killed and not auto-driving, left with no power at all.
+        // tracking = turret follows the goal. Otherwise it is held at zero (parked),
+        // or, if killed, left with no power at all.
         boolean homing = homeStep != HomeStep.DONE;
         boolean touchNow = homeTouch.isPressed();
         if (touchNow) touchEverPressed = true;
         HomeStep stepBefore = homeStep;
         double stepSecs = homeTimer.seconds();
         boolean tracking = aimOn && !turretKilled;
-        boolean autoDriving = alignState != AlignState.MANUAL;
-        boolean powerCut = turretKilled && !autoDriving;
+        boolean powerCut = turretKilled;
 
         updateMoveDir();
         double current = turretAngleRad();
@@ -1230,10 +815,8 @@ public class TeleMainTurret extends OpMode {
         lastTarget = tracking ? target : current; // tracking turned back ON starts from where the turret really is
         double err = target - current;
 
-        // Shoot when gamepad 2 R2 is held, OR automatically once the robot has arrived at the shooting
-        // zone with gamepad 1 R2 still held and the aim is locked.
-        boolean shooting = gamepad2.right_trigger > TRIGGER_THRESHOLD
-                || (alignState == AlignState.ARRIVED && aimLocked);
+        // Shoot while gamepad 2 R2 is held.
+        boolean shooting = gamepad2.right_trigger > TRIGGER_THRESHOLD;
 
         double power = 0;
         boolean minPowerActive = false;
@@ -1308,38 +891,60 @@ public class TeleMainTurret extends OpMode {
         turret.setPower(POWER_SIGN * sentPower);
 
         // Ready to shoot: never while homing; manual with turret off = always;
-        // tracking or auto-driving = within SHOOT_READY_RAD.
+        // tracking = within SHOOT_READY_RAD.
         boolean turretReady = !homing
-                && ((tracking || autoDriving) ? Math.abs(err) <= SHOOT_READY_RAD : true);
+                && (tracking ? Math.abs(err) <= SHOOT_READY_RAD : true);
 
         // ── Shooter mode (gamepad 2 dpad) ────────────────────────────────
         boolean dUp = gamepad2.dpad_up, dLeft = gamepad2.dpad_left, dRight = gamepad2.dpad_right;
         if (dUp && !lastDpadUp) shooterOn = !shooterOn;
-        if (dRight && !lastDpadRight) shooterTarget += VELOCITY_STEP;
-        if (dLeft && !lastDpadLeft) shooterTarget = Math.max(VELOCITY_MIN, shooterTarget - VELOCITY_STEP);
+        if (dRight && !lastDpadRight) shooterTrim += VELOCITY_STEP;
+        if (dLeft && !lastDpadLeft) shooterTrim -= VELOCITY_STEP;
         lastDpadUp = dUp; lastDpadRight = dRight; lastDpadLeft = dLeft;
+
+        // Speed for the distance to the goal right now, plus the operator's trim.
+        double shotDist = shotDistIn(pose, g0);
+        boolean pastGoal = presetIndex == 0 ? pose.y() > g0[1] : pose.y() < g0[1];
+        double shotBase = speedAt(SHOT_SPEEDS, pastGoal ? PRESET_SHOT_DIST_IN : shotDist);
+        double shooterTarget = Math.max(VELOCITY_MIN, shotBase + shooterTrim);
 
         // (shooting is decided above, before the turret, so the turret can stay calm while balls fly)
 
-        double shooterVelocity = shooterOn ? shooterTarget : 0;
         String shooterMode = shooterOn ? "ON" : "OFF";
-
-        double gameRamp = GAME_RAMP_EXTRA * Math.min(1.0, gameTimer.seconds() / GAME_RAMP_SECS);
-        double commandedVelocity = shooterOn ? (shooterVelocity + gameRamp) : 0;
-        leftShooter.setVelocity(commandedVelocity);
+        flywheel.setTarget(shooterOn ? shooterTarget : 0);
+        flywheel.update(batteryVolts); // batteryVolts was refreshed by updateVoltScale above
+        double flyErr = flywheel.getError(); // + = slower than target
+        boolean flywheelReady = shooterOn && Math.abs(flyErr) <= FlywheelController.READY_TPS;
 
         // ── SHOOT (held) ─────────────────────────────────────────────────
+        // Feed gate: start only at speed; pause if a shot drops the flywheel more than FEED_PAUSE_TPS.
+        if (!shooting) {
+            feeding = false;
+            burstStarted = false;
+        } else if (feeding) {
+            if (!shooterOn || flyErr > FEED_PAUSE_TPS) feeding = false;
+        } else if (flywheelReady) {
+            if (!burstStarted) burstWorstDrop = 0; // new burst
+            feeding = true;
+            burstStarted = true;
+        }
+        if (feeding) burstWorstDrop = Math.max(burstWorstDrop, flyErr);
+
         if (shooting && !lastShooting) kickTimer.reset();
         lastShooting = shooting;
-        boolean kickReady = shooting && turretReady && kickTimer.milliseconds() >= KICK_DELAY_MS;
+        // UP only inside the window [KICK_DELAY_MS, KICK_DELAY_MS + KICK_UP_MS) after R2 was pressed.
+        double kickMs = kickTimer.milliseconds();
+        boolean kickReady = shooting && kickMs >= KICK_DELAY_MS && kickMs < KICK_DELAY_MS + KICK_UP_MS;
+        kicker.setPosition(kickReady ? KICKER_UP : KICKER_DOWN);
 
         double intakePower;
         String intakeMode;
         if (shooting) {
-            intakePower = INTAKE_POWER;
-            intakeMode = "SHOOT-FEED";
-            blocker.setPosition(BLOCKER_OPEN);
-//            kicker.setPosition(kickReady ? KICKER_KICK : KICKER_BASE);
+            intakePower = feeding ? INTAKE_SHOOT_POWER : 0;
+            intakeMode = feeding ? "SHOOT-FEED"
+                    : !shooterOn ? "WAITING - shooter OFF (G2 dpad up)" : "WAITING FOR FLYWHEEL";
+            // Stays open for the rest of the hold once opened, so a recovery pause does not flap the servo.
+            blocker.setPosition(burstStarted ? BLOCKER_OPEN : BLOCKER_CLOSED);
         } else {
             if (gamepad2.a) {
                 intakePower = INTAKE_POWER;
@@ -1352,7 +957,6 @@ public class TeleMainTurret extends OpMode {
                 intakeMode = "STOPPED";
             }
             blocker.setPosition(BLOCKER_CLOSED);
-//            kicker.setPosition(KICKER_BASE);
         }
         leftIntake.setPower(intakePower);
         rightIntake.setPower(intakePower);
@@ -1368,40 +972,37 @@ public class TeleMainTurret extends OpMode {
         // ── Telemetry ────────────────────────────────────────────────────
         double[] g = goal();
         telemetry.addData("Loop time", "%.1f ms", loopMs);
-        telemetry.addData("Shooter", "%s target=%.0f commanded=%.0f actual=%.0f",
-                shooterMode, shooterVelocity, commandedVelocity, leftShooter.getVelocity());
-        telemetry.addData("Shooter set velocity", "%.0f  (F x%.3f)", shooterTarget, shooterFScale);
-        telemetry.addData("Game ramp", "+%.1f ticks/sec (%.0f s elapsed)", gameRamp, gameTimer.seconds());
-        telemetry.addData("Shooting", shooting ? (gamepad2.right_trigger > TRIGGER_THRESHOLD ? "YES (G2 R2)" : "YES (auto)") : "no");
+        telemetry.addData("Shooter", "%s target=%.0f actual=%.0f err=%+.0f power=%.2f %s",
+                shooterMode, flywheel.getTarget(), flywheel.getVelocity(), flyErr, flywheel.getPower(),
+                flywheelReady ? "(READY)" : "");
+        telemetry.addData("Last burst worst drop", "%.0f ticks/s under target", burstWorstDrop);
+        double maxNow = FlywheelController.maxReachable(batteryVolts);
+        telemetry.addData("Shooter set velocity", "%.0f = table %.0f %+.0f trim%s  (battery can hold %.0f)%s",
+                shooterTarget, shotBase, shooterTrim, pastGoal ? " (PAST GOAL: preset speed)" : "", maxNow,
+                shooterTarget > maxNow ? "  !! TOO HIGH FOR THIS BATTERY" : "");
+        telemetry.addData("Table row here", "{ %.1f, %.0f },", shotDist, shooterTarget); // copy into SHOT_SPEEDS
+        telemetry.addData("Shooting", shooting ? "YES (G2 R2)" : "no");
         if (shooting) {
             telemetry.addData("Kick delay", "%.0f / %d ms %s",
                     Math.min(kickTimer.milliseconds(), KICK_DELAY_MS), KICK_DELAY_MS,
-                    kickReady ? "(FIRING)" : (turretReady ? "(waiting)" : "(WAITING FOR TURRET)"));
+                    kickReady ? "(UP)" : kickMs < KICK_DELAY_MS ? "(waiting)" : "(done, release R2 to re-arm)");
         }
         telemetry.addData("Intake", intakeMode);
-        telemetry.addData("Blocker", shooting ? "OPEN" : "CLOSED");
-        telemetry.addData("Kicker", kickReady ? "KICK" : "BASE");
+        telemetry.addData("Blocker", shooting && burstStarted ? "OPEN" : "CLOSED");
+        telemetry.addData("Kicker", kickReady ? "UP" : "DOWN");
         telemetry.addData("Flower", flowerUp ? "UP" : "DOWN");
         telemetry.addLine("---");
         telemetry.addData("Alliance / preset", "%s #%d  goal=(%.0f, %.0f)", alliance, presetIndex, g[0], g[1]);
         telemetry.addData("Pose", "x=%.1f y=%.1f h=%.1f deg",
                 pose.x(), pose.y(), Math.toDegrees(pose.heading()));
-        telemetry.addData("Distance to goal", "%.1f in", Math.hypot(g[0] - pose.x(), g[1] - pose.y()));
+        telemetry.addData("Distance to goal", "%.1f in (from the turret)", shotDist);
         telemetry.addData("Goal side", "%.1f in %s of goal  %s zone row=%s  offset=%.1f deg",
                 Math.abs(rightIn), rightIn >= 0 ? "RIGHT" : "LEFT", alliance,
                 zoneIdx >= 0 ? String.valueOf(zoneIdx + 1) : "none(default)", Math.toDegrees(sideOffset));
-        telemetry.addData("TURRET", turretKilled ? (autoDriving ? "KILLED (locked for auto-drive)" : "KILLED (no power)")
+        telemetry.addData("TURRET", turretKilled ? "KILLED (no power)"
                 : (aimOn ? "AIM ON" : "AIM OFF (parked)"));
         telemetry.addData("Turret homing", "%s%s", homeStep,
                 homeFailed ? "  FAILED - sensor not hit, using INIT zero" : "");
-        telemetry.addData("Auto-drive (G1 R2)", "%s busy=%b route=%s", alignState, follower.isBusy(),
-                alignState == AlignState.MANUAL ? "-" : (routeCorners > 0 ? "curving (" + routeCorners + " pts)" : "straight"));
-        if (autoDriving) {
-            telemetry.addData("Shoot target", "x=%.1f y=%.1f h=%.0f deg",
-                    alignTarget.x(), alignTarget.y(), Math.toDegrees(alignTarget.heading()));
-            telemetry.addData("Aim error", "%.2f deg %s", Math.toDegrees(aimErrorRad()),
-                    alignState == AlignState.ARRIVED ? (aimLocked ? "(LOCKED - shooting)" : "(waiting to line up)") : "");
-        }
         telemetry.addData("Turret", "now=%.1f target=%.1f err=%.2f deg %s",
                 Math.toDegrees(current), Math.toDegrees(target), Math.toDegrees(err),
                 homing ? "(HOMING)" : powerCut ? "(NO POWER)" : (!tracking ? "(parked)" : Math.abs(err) <= TOLERANCE_RAD ? "(ON TARGET)"
@@ -1437,14 +1038,13 @@ public class TeleMainTurret extends OpMode {
 
     @Override
     public void stop() {
-        Scheduler.reset();
         if (turret != null) turret.setPower(0);
         if (homeServo != null) homeServo.setPosition(HOME_SERVO_DOWN);
-        leftShooter.setPower(0);
+        flywheel.stop();
         leftIntake.setPower(0);
         rightIntake.setPower(0);
         setFlowerPosition(FLOWER_DOWN);
         blocker.setPosition(BLOCKER_CLOSED);
-//        kicker.setPosition(KICKER_BASE);
+        if (kicker != null) kicker.setPosition(KICKER_DOWN);
     }
 }
