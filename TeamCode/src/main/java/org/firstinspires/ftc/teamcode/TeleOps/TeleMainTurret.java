@@ -240,42 +240,34 @@ public class TeleMainTurret extends OpMode {
 
     // RED preset 0.
     private static final double[][] RED0_AIM_ZONES = {
-//            {-15,   15,  0.0},   // within 15 in of goal center -> aim dead center
-//            {-30,  -15,  1.5},   // 15-30 in LEFT of goal       -> 1.5 deg left
-//            {-999, -30,  3.0},   // more than 30 in LEFT        -> 3.0 deg left
-//            { 15,   30, -1.5},   // 15-30 in RIGHT of goal      -> 1.5 deg right
-//            { 30,  999, -3.0},   // more than 30 in RIGHT       -> 3.0 deg right
-//            {-999, 999, 0.0},    // fallback, keep last
+            {   5,  20, -1.0},   // 5-20 in RIGHT of goal          -> 1 deg right
+            {  20, 999, -2.0},   // more than 20 in RIGHT of goal  -> 2 deg right
     };
 
     // RED preset 1.
     private static final double[][] RED1_AIM_ZONES = {
-//            {-15,   15,  0.0},   // within 15 in of goal center -> aim dead center
-//            {-30,  -15,  1.5},   // 15-30 in LEFT of goal       -> 1.5 deg left
-//            {-999, -30,  3.0},   // more than 30 in LEFT        -> 3.0 deg left
-//            { 15,   30, -1.5},   // 15-30 in RIGHT of goal      -> 1.5 deg right
-//            { 30,  999, -3.0},   // more than 30 in RIGHT       -> 3.0 deg right
-//            {-999, 999, 0.0},    // fallback, keep last
+            { -10,   0,  7.0},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
+            { -30, -10,  7.0},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
+            {-999, -30,  7.0},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
+            {23, 28,  3.0},   // right side            -> 2 deg left, keep last
+            {28, 999, 2.5},
+            {0, 23, 3}
     };
 
     // BLUE preset 0.
     private static final double[][] BLUE0_AIM_ZONES = {
-//            {-15,   15,  0.0},   // within 15 in of goal center -> aim dead center
-//            {-30,  -15,  1.5},   // 15-30 in LEFT of goal       -> 1.5 deg left
-//            {-999, -30,  3.0},   // more than 30 in LEFT        -> 3.0 deg left
-//            { 15,   30, -1.5},   // 15-30 in RIGHT of goal      -> 1.5 deg right
-//            { 30,  999, -3.0},   // more than 30 in RIGHT       -> 3.0 deg right
-//            {-999, 999, 0.0},    // fallback, keep last
+            {   5,  20, -1.0},   // 5-20 in RIGHT of goal          -> 1 deg right
+            {  20, 999, -2.0},   // more than 20 in RIGHT of goal  -> 2 deg right
     };
 
     // BLUE preset 1.
     private static final double[][] BLUE1_AIM_ZONES = {
-//            {-15,   15,  0.0},   // within 15 in of goal center -> aim dead center
-//            {-30,  -15,  1.5},   // 15-30 in LEFT of goal       -> 1.5 deg left
-//            {-999, -30,  3.0},   // more than 30 in LEFT        -> 3.0 deg left
-//            { 15,   30, -1.5},   // 15-30 in RIGHT of goal      -> 1.5 deg right
-//            { 30,  999, -3.0},   // more than 30 in RIGHT       -> 3.0 deg right
-//            {-999, 999, 0.0},    // fallback, keep last
+            { -10,   0,  7.0},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
+            { -30, -10,  7.0},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
+            {-999, -30,  7.0},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
+            {23, 28,  3.0},   // right side            -> 2 deg left, keep last
+            {28, 999, 2.5},
+            {0, 23, 3}
     };
     private static final double AIM_DEFAULT_DEG = 0.0;
 
@@ -335,7 +327,7 @@ public class TeleMainTurret extends OpMode {
     private static final double HOME_POWER = 0.6;         // homing power at NOMINAL_VOLTAGE (+ = left)
     // HOME OFFSET: the REAL zero is this many ticks from the touch-sensor spot. Average of 6 runs:
     // -275, -250, -265, -244, -255, -233 -> -254 (about -7.0 deg, spread +-21 ticks = +-0.6 deg).
-    private static final int REAL_ZERO_TICKS_FROM_HOME = -254;
+    private static final int REAL_ZERO_TICKS_FROM_HOME = -404;
     private static final double HOME_SWITCH_RAD = -ENCODER_SIGN * REAL_ZERO_TICKS_FROM_HOME / TICKS_PER_RAD;
     private static final double HOME_SWITCH_DEG = Math.toDegrees(HOME_SWITCH_RAD);
     private static final double HOME_SERVO_MS = 300;      // wait for the servo to move (up and down)

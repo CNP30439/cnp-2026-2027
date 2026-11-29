@@ -44,9 +44,9 @@ import java.util.function.DoubleFunction;
 //   on paths 5 and 6 (built at that moment with .constant(that heading)). No turning after path 4.
 //   3. Flower DOWN, intake ON. Path 3 (drops to PATH3_SLOW_SPEED 0.6 in its last 10 in). Wait INTAKE_S
 //      (2 s), intake OFF.
-//   4. Turret -> TURRET_SHOT3, blocker OPEN, path 4 (ends facing 90 deg). SHOOT.
+//   4. Turret -> TURRET_SHOT3, shooter -> SHOOTER_TPS_SHOT3, blocker OPEN, path 4 (ends facing 90 deg). SHOOT.
 //      Blocker STAYS OPEN from here to the end.
-//   5. Shooter -> SHOOTER_TPS_LAST, intake ON. Path 5 (intake on the whole way). Wait INTAKE_S. SHOOT.
+//   5. Back up BACK_UP_IN (15 in) toward field -y, full speed. Shooter -> SHOOTER_TPS_LAST, intake ON. Path 5 (intake on the whole way). Wait INTAKE_S. SHOOT.
 //      Intake OFF. Path 6 = park.
 //
 // BLOCKER: open/closed is set by the BLOCKER_OPEN / BLOCKER_CLOSE plan steps. While a shot is feeding
@@ -87,15 +87,17 @@ public class AutoPath extends OpMode {
     // ── Plan values (tune these) ─────────────────────────────────────────────
     private static final int TURRET_SHOT1 = 3225;         // ticks from real zero, shots 1 and 2
     private static final int TURRET_SHOT3 = 850;          // ticks from real zero, shots 3 and 4
-    private static final double SHOOTER_TPS = 1150;       // flywheel ticks/s, shots 1-3
-    private static final double SHOOTER_TPS_LAST = 1200;  // flywheel ticks/s, LAST shot (shot 4). Tune this
+    private static final double SHOOTER_TPS = 1150;       // flywheel ticks/s, shots 1 and 2
+    private static final double SHOOTER_TPS_SHOT3 = 1100; // flywheel ticks/s, shot 3 (second last). Tune this
+    private static final double SHOOTER_TPS_LAST = 1160;  // flywheel ticks/s, LAST shot (shot 4). Tune this
     private static final double PATH1_END_INTAKE_S = 1.0; // end of path 1: stop and intake this long
     private static final double SHOOT_S = 3.0;            // feed time per shot, from the first feed
     private static final double INTAKE_S = 2.0;           // intake time at the end of paths 3 and 5
     // Drive speeds as a fraction of Pedro's full speed (1.0 = full).
     private static final double PATH_SPEED = 0.8;         // paths 2-6: 20 % slower than full
     private static final double PATH1_SPEED = 0.5;        // path 1
-    private static final double PATH5_SPEED = 1.0;        // path 5: full speed
+    private static final double PATH5_SPEED = 1.0;        // path 5 and the back-up before it: full speed
+    private static final double BACK_UP_IN = 15.0;        // before path 5: drive this far toward field -y
     private static final double PATH3_SLOW_LAST_IN = 10.0; // path 3: within this many inches of its end...
     private static final double PATH3_SLOW_SPEED = 0.6;    // ...drop to this fraction of full speed
     private static final double PATH1_TIMEOUT_S = 10.0;   // path 1 only: slow, so it gets more time
@@ -289,9 +291,10 @@ public class AutoPath extends OpMode {
                 step(Do.FLOWER_DOWN), step(Do.INTAKE_ON), drive(path3),
                 waitS(INTAKE_S), step(Do.INTAKE_OFF),
                 // 4. turret to shot 3, blocker open from the start of path 4 to the end, shoot
-                turretTo(TURRET_SHOT3), step(Do.BLOCKER_OPEN), drive(path4),
+                turretTo(TURRET_SHOT3), shooterTo(SHOOTER_TPS_SHOT3), step(Do.BLOCKER_OPEN), drive(path4),
                 step(Do.SHOOT),
-                // 5. path 5, intake, shoot, park
+                // 5. 15 in toward field -y (full speed), path 5, intake, shoot, park
+                driveHeld(h -> atSpeed(paths.backUp(h), PATH5_SPEED)),
                 shooterTo(SHOOTER_TPS_LAST), step(Do.INTAKE_ON), driveHeld(h -> atSpeed(paths.line5(h), PATH5_SPEED)),
                 waitS(INTAKE_S), step(Do.SHOOT),
                 step(Do.INTAKE_OFF), driveHeld(h -> atSpeed(paths.line6(h), PATH_SPEED)),
@@ -642,12 +645,17 @@ public class AutoPath extends OpMode {
         public final Path line1, line2, line3, line4;
 
         /** Paths 5 and 6 hold heading h (radians): the robot's heading when path 4 ended. */
-        public Path line5(double h) {
-            return line(p.of(49.000, 127.566, 0.0), p.of(50.000, 131.000, 0.0)).constant(h);
+        /** Before path 5: 15 in toward field -y (away from the wall) from where path 4 ends. */
+        public Path backUp(double h) {
+            return line(p.of(52.000, 127.566, 0.0), p.of(52.000, 127.566 - BACK_UP_IN, 0.0)).constant(h);
+        }
+
+        public Path line5(double h) { // starts where backUp ends
+            return line(p.of(52.000, 127.566 - BACK_UP_IN, 0.0), p.of(52.000, 132.000, 0.0)).constant(h);
         }
 
         public Path line6(double h) {
-            return line(p.of(50.000, 131.000, 0.0), p.of(10.000, 115.564, 0.0)).constant(h);
+            return line(p.of(52.000, 131.000, 0.0), p.of(10.000, 115.564, 0.0)).constant(h);
         }
 
         public Paths() {
