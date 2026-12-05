@@ -25,9 +25,9 @@ public class FlywheelController {
     // 13.0149 * 14 / 32767 = 0.00556 V per tick/s, no kS. kP is a starting guess and is about 35x stronger
     // than the old hub P (1.5 = about 0.0006 V per tick/s). So even before tuning, the real wheel speed at
     // the same target can differ from the old code: re-check where shots land. Run the tuner, replace all three.
-    public static double kS = 0.4796;    // volts that just overcome friction
-    public static double kV = 0.004853;  // volts per tick/s of target
-    public static double kP = 0.12;      // volts per tick/s of error (spin-up and recovery after a shot)
+    public static double kS = 0.0;       // volts that just overcome friction
+    public static double kV = 0.00556;   // volts per tick/s of target
+    public static double kP = 0.02;      // volts per tick/s of error (spin-up and recovery after a shot)
 
     // "At speed": within this many ticks/s of target. TeleOp only feeds balls inside it; the tuner times
     // spin-up and recovery against it. Shots still vary a lot -> lower it. Waits too long -> raise it.

@@ -22,6 +22,7 @@ import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.teamcode.TurretCodes.BangBangController;
 import org.firstinspires.ftc.teamcode.TurretCodes.FlywheelController;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
@@ -30,6 +31,15 @@ import java.util.function.DoubleFunction;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // AutoPath — Pedro Pathing 3 auto with turret homing, shooting and kicker.
+//
+// FLYWHEEL: PIDF (PidfFlywheel below), NOT the bang-bang TeleMainTurret uses.
+//   power = (kS + kV * target + kP * (target - speed)) / battery volts, the same law and the same
+//   kS / kV / kP as FlywheelController.java ("Test: Shooter Tuner" values). Tune the gains there, not here.
+//   SPEED comes from the REV Through Bore position count, like BangBangController (motor.getVelocity()
+//   overflows with that encoder), using BangBangController's encoder constants.
+//   SAFETY: speed reads clearly NEGATIVE -> power 0 (FAULT). Near full power for STALL_MS while still under
+//   half speed during a READY / SHOOT step -> power 0 (STALL, jammed) until that step ends.
+//   Telemetry "Shooter" shows the mode.
 //
 // START: robot at x=56.263, y=10, facing 180 deg.
 //
@@ -47,7 +57,7 @@ import java.util.function.DoubleFunction;
 //   4. Turret -> TURRET_SHOT3, shooter -> SHOOTER_TPS_SHOT3, blocker OPEN, path 4 (ends facing 90 deg). SHOOT.
 //      Blocker STAYS OPEN from here to the end.
 //   5. Back up BACK_UP_IN (15 in) toward field -y, full speed. Shooter -> SHOOTER_TPS_LAST, intake ON. Path 5 (intake on the whole way). Wait INTAKE_S. SHOOT.
-//      Intake OFF. Path 6 = park.
+//      Intake OFF. Turret -> TURRET_PARK (-200 ticks). Path 6 = park.
 //
 // BLOCKER: open/closed is set by the BLOCKER_OPEN / BLOCKER_CLOSE plan steps. While a shot is feeding
 // it is always open.
@@ -83,10 +93,14 @@ public class AutoPath extends OpMode {
 
     private static final PoseFactory p = PoseFactory.degrees();
     public static final Pose START_POSE = p.of(56.263, 10.000, -180.000);
+    // Where path 6 parks (red side). Heading 90 = what path 4 is built to end with; the robot really holds the
+    // heading it had when path 4 ended. TeleMainTurret starts from here (mirrored for blue).
+    public static final Pose END_POSE = p.of(10.000, 115.564, 90.0);
 
     // ── Plan values (tune these) ─────────────────────────────────────────────
     private static final int TURRET_SHOT1 = 3225;         // ticks from real zero, shots 1 and 2
-    private static final int TURRET_SHOT3 = 850;          // ticks from real zero, shots 3 and 4
+    private static final int TURRET_SHOT3 = 700;          // ticks from real zero, shots 3 and 4
+    private static final int TURRET_PARK = -200;          // ticks from real zero, end of auto (set during path 6)
     private static final double SHOOTER_TPS = 1150;       // flywheel ticks/s, shots 1 and 2
     private static final double SHOOTER_TPS_SHOT3 = 1100; // flywheel ticks/s, shot 3 (second last). Tune this
     private static final double SHOOTER_TPS_LAST = 1160;  // flywheel ticks/s, LAST shot (shot 4). Tune this
@@ -185,7 +199,7 @@ public class AutoPath extends OpMode {
     private Follower follower;
     private Foresight foresight;            // Pedro's path algorithm: speed caps and speed telemetry
     private DcMotorEx turret, leftShooter, leftIntake, rightIntake;
-    private FlywheelController flywheel;
+    private PidfFlywheel flywheel;          // PIDF (FlywheelController gains), speed from the Through Bore
     private Servo flowerA, flowerB, blocker, kicker, homeServo;
     private TouchSensor homeTouch;
     private DistanceSensor distance;        // "distance": kicker only kicks when it reads > KICK_MIN_DIST_IN
@@ -247,8 +261,8 @@ public class AutoPath extends OpMode {
         pinpoint = pinpoints.isEmpty() ? null : pinpoints.get(0);
 
         leftShooter = hardwareMap.get(DcMotorEx.class, "ls");
-        leftShooter.setDirection(DcMotorSimple.Direction.FORWARD);
-        flywheel = new FlywheelController(leftShooter);
+        leftShooter.setDirection(DcMotorSimple.Direction.REVERSE); // same as TeleOp (2026-12-04: FORWARD spun backwards)
+        flywheel = new PidfFlywheel(leftShooter); // RUN_WITHOUT_ENCODER + FLOAT, power 0
 
         leftIntake = hardwareMap.get(DcMotorEx.class, "li");
         rightIntake = hardwareMap.get(DcMotorEx.class, "ri");
@@ -297,7 +311,8 @@ public class AutoPath extends OpMode {
                 driveHeld(h -> atSpeed(paths.backUp(h), PATH5_SPEED)),
                 shooterTo(SHOOTER_TPS_LAST), step(Do.INTAKE_ON), driveHeld(h -> atSpeed(paths.line5(h), PATH5_SPEED)),
                 waitS(INTAKE_S), step(Do.SHOOT),
-                step(Do.INTAKE_OFF), driveHeld(h -> atSpeed(paths.line6(h), PATH_SPEED)),
+                // 6. turret to its end-of-auto spot, then park (turret turns while the robot drives)
+                step(Do.INTAKE_OFF), turretTo(TURRET_PARK), driveHeld(h -> atSpeed(paths.line6(h), PATH_SPEED)),
         };
         for (int i = 0; i < plan.length; i++) if (plan[i].path == path4) path4Index = i;
     }
@@ -365,6 +380,8 @@ public class AutoPath extends OpMode {
 
         // Flywheel: on from PLAY until the end.
         flywheel.setTarget(now != null ? shooterTps : 0);
+        // Full power only on the first spin-up (READY) and while a shot step runs; capped while driving.
+        flywheel.setShooting(now == Do.READY || shooting);
         flywheel.update(batteryVolts);
         double flyErr = flywheel.getError(); // + = slower than target
 
@@ -404,8 +421,9 @@ public class AutoPath extends OpMode {
                     end.x(), end.y(), Math.toDegrees(end.heading()));
         }
         telemetry.addData("Step", now != null ? (stepIndex + 1) + " / " + plan.length + "  " + now : "DONE");
-        telemetry.addData("Shooter", "target=%.0f actual=%.0f err=%+.0f %s",
-                flywheel.getTarget(), flywheel.getVelocity(), flyErr, flywheelReady() ? "(READY)" : "");
+        telemetry.addData("Shooter", "target=%.0f actual=%.0f err=%+.0f power=%.2f %s %s",
+                flywheel.getTarget(), flywheel.getVelocity(), flyErr, flywheel.getPower(),
+                flywheel.getMode(), flywheelReady() ? "(READY)" : "");
         telemetry.addData("Turret ticks from REAL zero", "%d  target %d  %s%s", turretTicks(), turretTarget,
                 homeStep != HomeStep.DONE ? "HOMING " + homeStep : holding ? "(HOLD)" : "",
                 homeFailed ? "  HOMING FAILED - INIT spot is 0" : "");
@@ -609,6 +627,79 @@ public class AutoPath extends OpMode {
         }
     }
 
+    /**
+     * Shooter PIDF for the auto: FlywheelController.computePower (kS / kV / kP from FlywheelController.java)
+     * on the speed from the Through Bore position count. Same methods the auto used on BangBangController.
+     */
+    static final class PidfFlywheel {
+        static final double FAULT_TPS = 100;       // speed below -this = reading is backwards: power 0
+        static final double STALL_MS = 1500;       // near full power this long ...
+        static final double STALL_FRACTION = 0.5;  // ... and still under this x target = jammed: power 0
+        static final double STALL_POWER = 0.95;    // "near full power"
+
+        private final DcMotorEx motor;
+        private double target = 0, velocity = 0, power = 0;
+        private int lastPos = 0;
+        private long lastNs = -1;          // -1 = no read yet
+        private boolean shooting = false;  // READY / SHOOT step running: the stall check is armed
+        private boolean stalled = false;
+        private long fullSinceNs = -1;     // when power went near full, -1 = not near full
+        private String mode = "OFF";
+
+        PidfFlywheel(DcMotorEx motor) {
+            this.motor = motor;
+            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT); // coast down, no braking shock
+            motor.setPower(0);
+        }
+
+        void setTarget(double ticksPerSec) { target = Math.max(0, ticksPerSec); }
+
+        /** true during READY / SHOOT steps. false clears a stall (the jammed shot is over). */
+        void setShooting(boolean shooting) {
+            this.shooting = shooting;
+            if (!shooting) { stalled = false; fullSinceNs = -1; }
+        }
+
+        /** Reads the speed and sends the new power. Call once per loop. */
+        void update(double batteryVolts) {
+            long now = System.nanoTime();
+            int pos = motor.getCurrentPosition();
+            if (lastNs >= 0 && now > lastNs) { // old motor-encoder units (28 / turn): the tuned numbers stay valid
+                velocity = BangBangController.ENCODER_SIGN * (pos - lastPos) / ((now - lastNs) / 1e9)
+                        * BangBangController.OLD_TICKS_PER_REV / BangBangController.SENSOR_COUNTS_PER_REV;
+            }
+            lastPos = pos;
+            lastNs = now;
+
+            if (target <= 0 || batteryVolts <= 0) { power = 0; stalled = false; fullSinceNs = -1; mode = "OFF"; }
+            else if (velocity < -FAULT_TPS) { power = 0; fullSinceNs = -1; mode = "FAULT: SPEED READS NEGATIVE"; }
+            else if (stalled) { power = 0; mode = "STALL: JAMMED?"; }
+            else {
+                power = FlywheelController.computePower(target, velocity, batteryVolts);
+                mode = "PIDF";
+                if (power >= STALL_POWER && shooting) {
+                    if (fullSinceNs < 0) fullSinceNs = now;
+                    if ((now - fullSinceNs) / 1e6 > STALL_MS && velocity < STALL_FRACTION * target) {
+                        stalled = true; power = 0; mode = "STALL: JAMMED?";
+                    }
+                } else {
+                    fullSinceNs = -1;
+                }
+            }
+            motor.setPower(power);
+        }
+
+        void stop() { target = 0; power = 0; mode = "OFF"; motor.setPower(0); }
+
+        double getTarget() { return target; }
+        double getVelocity() { return velocity; }
+        double getPower() { return power; }
+        /** + = slower than target. */
+        double getError() { return target - velocity; }
+        String getMode() { return mode; }
+    }
+
     /** This path with Pedro's speed cap at this fraction of full speed, only while it runs. */
     private Path atSpeed(Path path, double fraction) {
         return path.with(foresight.config.maxPathSpeed.at(fraction));
@@ -655,7 +746,7 @@ public class AutoPath extends OpMode {
         }
 
         public Path line6(double h) {
-            return line(p.of(52.000, 131.000, 0.0), p.of(10.000, 115.564, 0.0)).constant(h);
+            return line(p.of(52.000, 131.000, 0.0), p.of(END_POSE.x(), END_POSE.y(), 0.0)).constant(h);
         }
 
         public Paths() {

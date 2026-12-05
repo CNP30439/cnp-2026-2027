@@ -5,7 +5,35 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 // Pedro manual drive + turret that keeps pointing at the goal (on/off switch)
 // + shooter, intake, flower, blocker, kicker, prism.
 //
-// THIS REVISION (shoot on the move REMOVED, anti-shake):
+// THIS REVISION (bang-bang flywheel, 2026-12-03):
+//   * FLYWHEEL uses BangBangController (bang-bang only, no PID): more than 40 slow = FULL power, a little
+//     slow = FULL for only PULSE_MS (40 ms) then hold power, more than 40 fast = 0 (coast). Plain bang-bang
+//     overshot on this slower loop ("crazy fast for a while") and its on/off torque shook the turret.
+//   * Full power ONLY while R2 is held. Otherwise the shooter is capped at 1.25 x hold power, so a bad
+//     speed reading (loose encoder cable) cannot race the wheel.
+//   * SHOOT FEED NEVER PAUSES mid-burst: once the flywheel was READY during this R2 hold, the intake keeps
+//     feeding until R2 is released (or the shooter is turned off), however far a ball drops the wheel.
+//   * Intake while shooting ramps from INTAKE_SHOOT_START (0.8) to INTAKE_SHOOT_END (0.9) over
+//     INTAKE_RAMP_S from the first feed of the burst.
+//   * KICKER kicked too early: KICK_MIN_DIST_IN 3.0 -> 3.1, and after "distance" reads more than that it
+//     waits KICK_WAIT_MS (100 ms) before the kick starts. Releasing R2 during the wait cancels that kick.
+//
+// PREVIOUS REVISION (shooter tuning + kicker, 2026-12-02):
+//   * KICKER uses the "distance" sensor and can kick MORE THAN ONCE per R2 hold:
+//       - KICK_DELAY_MS after R2 is pressed, it kicks every time "distance" reads more than KICK_MIN_DIST_IN,
+//         for as long as R2 is held.
+//       - A started kick ALWAYS finishes: UP for KICK_UP_MS even if R2 is released or pressed again.
+//       - After each kick it gets KICK_DOWN_MS to come back down before the next kick can start.
+//       - No "distance" sensor in the config = one kick per R2 press on the timer (the old way).
+//     The sensor is only read while a kick is allowed (each read is slow and costs loop time).
+//   * FLYWHEEL tuned with "Test: Shooter Tuner". The values live in FlywheelController.java:
+//       kS = 0.3507   kV = 0.004788   kP = 0.07630 (was 0.02)
+//     With these a ball drops the wheel 40-60 ticks/s and it is back on target in about 0.2 s, no overshoot.
+//     (kS / kV are still used: BangBangController's low power is built from them.)
+//   * Shot speed test at the tuning spot: 1200 = over the goal, 1100 = short -> SHOOTER_START_VELOCITY 1150.
+//     Check it with a full 4-ball burst, then fill SHOT_SPEEDS (see SHOT SPEED FROM DISTANCE below).
+//
+// OLDER REVISION (shoot on the move REMOVED, anti-shake):
 //   * Shoot-on-the-move aim lead removed: the turret aims at the real goal from where the robot is now.
 //   * Kept: kD brakes the DIFFERENCE between turret speed and target speed (does not fight tracking).
 //   * SHOOT_READY_DEG back to 1.0.
@@ -38,20 +66,21 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 //
 //   * GAMEPAD 1 LEFT TRIGGER (L2) = TURRET KILL SWITCH. Press to cut ALL turret power, press again
 //     to bring it back. (Motor is in BRAKE, so it resists turning by hand while killed.)
-//   * KICKER: DOWN (0.550) until R2. Each R2 press: wait 250 ms, UP (0.850) for 50 ms, back DOWN.
-//     It is on a timer only: it does NOT wait for the turret, the flywheel or homing.
+//   * KICKER: DOWN (0.550) until R2. While R2 is held (from 250 ms after the press): each time "distance"
+//     reads more than 3.1 in it waits 100 ms, then UP (0.850) for 250 ms, with 250 ms back DOWN between kicks.
+//     It does NOT wait for the turret, the flywheel or homing.
 //
 // HARDWARE (names must match the Robot Configuration)
 //   fl, fr, bl, br (Pedro Constants) | ls shooter | li, ri intake (ri REVERSED)
-//   linkageleft, linkageright (flower) | blocker | kicker | prism | turret (ELC encoder on its encoder port)
-//   homeservo | touch
+//   linkageleft, linkageright (flower) | blocker | kicker | distance (optional) | prism
+//   turret (ELC encoder on its encoder port) | homeservo | touch
 //
 // INIT (gamepad 1): dpad up = RED, dpad down = BLUE.
 //
 // GAMEPAD 1 (driver)
 //   left stick = drive/strafe, right stick X = rotate
 //   B (press)            = switch preset 0 <-> 1 (changes goal + reset pose)
-//   X (press)            = reset pose to the preset's start pose
+//   X (press)            = reset pose to the preset's wall pose
 //   right bumper (press) = TURRET AIM ON / OFF (OFF parks turret at zero)
 //   L2 (press)           = TURRET KILL SWITCH (cuts all turret power, press again to restore)
 //
@@ -60,17 +89,18 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 //   dpad left / right = shooter trim -/+ 25 ticks/sec on top of the distance speed (SHOT_SPEEDS)
 //   A / B        = intake in / out (hold)
 //   Y            = toggle flower up / down
+//   X (press)    = re-home the turret (same as PLAY: servo up, left to the touch sensor = zero,
+//                  servo down, then tracking)
 //   R2 (hold)    = SHOOT: blocker OPENS and the intake feeds once the flywheel is within
-//                  FlywheelController.READY_TPS of its target. If a shot drops the flywheel more than
-//                  FEED_PAUSE_TPS below target, the intake pauses until it is back within READY_TPS.
-//                  Release: blocker CLOSED. Kicker: 250 ms after the press, UP 50 ms, then DOWN.
+//                  BangBangController.READY_TPS of its target. After that it keeps feeding (no pause on a
+//                  speed drop), ramping INTAKE_SHOOT_START -> INTAKE_SHOOT_END.
+//                  Release: blocker CLOSED. Kicker: see KICKER above (repeats while R2 is held).
 //   NOTE: R2 does not spin the shooter up. Turn it on with dpad up first (R2 waits while it is off).
 //
-// FLYWHEEL: FlywheelController (kS + kV feedforward in VOLTS + kP), tuned with "Test: Shooter Tuner".
-// The hub's built-in velocity PIDF is no longer used. The old GAME RAMP (+25 ticks/s over the match) is
-// removed: nothing recorded why it was there, and the new kP holds the target several times tighter than
-// the old hub P against slow drift. Shots fall short late in a match -> check the "Shooter ... err" telemetry.
-// The real wheel speed at the same target can differ from the old code: re-check where shots land.
+// FLYWHEEL: BangBangController, bang-bang only: full power when far below target, short PULSE_MS bursts
+// when a little below, hold power / coast above. Tune PULSE_MS with "Test: Bang-Bang Shooter".
+// The hub's built-in velocity PIDF is not used. Shots fall short late in a match -> check the
+// "Shooter ... err" telemetry and the battery.
 //
 // SHOT SPEED FROM DISTANCE: flywheel target = SHOT_SPEEDS(distance from the TURRET to the goal) + operator trim.
 // Drive closer or farther and the speed follows by itself. TO FILL IN THE TABLE (tune the flywheel first,
@@ -98,13 +128,17 @@ import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.DistanceSensor;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.TouchSensor;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
 import org.firstinspires.ftc.teamcode.Prism.GoBildaPrismDriver;
+import org.firstinspires.ftc.teamcode.TurretCodes.BangBangController;
 import org.firstinspires.ftc.teamcode.TurretCodes.FlywheelController;
+import org.firstinspires.ftc.teamcode.TurretCodes.TunerLink;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
 import java.util.Arrays;
@@ -116,8 +150,11 @@ public class TeleMainTurret extends OpMode {
 
     private static final PoseFactory p = PoseFactory.degrees();
 
-    public static final double[][] RED_GOALS  = { {57, 53}, {57, 90} };
-    public static final double[][] BLUE_GOALS = { {84.5, 53}, {84.5, 90} };
+    //    public static final double[][] RED_GOALS  = { {57, 53}, {57, 90} };   old
+    //    public static final double[][] BLUE_GOALS = { {84.5, 53}, {84.5, 90} };   old
+    public static final double[][] RED_GOALS  = { {59.25, 55.5}, {59.25, 88.5} };
+
+    public static final double[][] BLUE_GOALS = { {84.75, 55.5}, {84.75, 88.5} };
 
     public static final Pose[] RED_RESET_POSES = {
             p.of(7.25, 8, -90), p.of(7.25, 136, 90)
@@ -125,6 +162,21 @@ public class TeleMainTurret extends OpMode {
     public static final Pose[] BLUE_RESET_POSES = {
             p.of(135.25, 8, -90), p.of(135.25, 136, 90)
     };
+
+    // TELEOP START = where AutoPath parks. Picking the alliance in INIT (dpad up RED / down BLUE) sets it.
+    // AutoPath only has a red version; blue = the same spot mirrored across the field center line x = 72
+    // (same rule as RED_GOALS -> BLUE_GOALS: 144 - 59.25 = 84.75): x -> 144 - x, y same, heading -> 180 - heading.
+    //   red  (10.0, 115.564, 90 deg)  ->  blue (134.0, 115.564, 90 deg)
+    // X (gamepad 1) still resets to the wall poses above.
+    // KEEP IN SYNC with AutoPath path 6 (line6) end point: change both if the park spot moves.
+    private static final double FIELD_IN = 144.0;
+    public static final Pose RED_TELEOP_START = p.of(10.000, 115.564, 90.0);
+    public static final Pose BLUE_TELEOP_START = mirrorToBlue(RED_TELEOP_START);
+
+    /** A red-side pose mirrored to the blue side (across x = 72). */
+    static Pose mirrorToBlue(Pose red) {
+        return p.of(FIELD_IN - red.x(), red.y(), 180.0 - Math.toDegrees(red.heading()));
+    }
 
     // ── Drive ────────────────────────────────────────────────────────────────
     private Follower follower;
@@ -205,7 +257,7 @@ public class TeleMainTurret extends OpMode {
     private static final double SPIN_FILTER = 0.25;  // 0..1, higher = less smoothing (faster feedforward)
     // Largest believable goal-bearing rate. Stops a turret kick when the pose or goal jumps (X / B press).
     private static final double MAX_GOAL_RATE_RAD = Math.toRadians(400);   // rad/s
-    // Kicker only fires while the turret is this close to its target. 180 = gate off.
+    // Turret "ready" band (telemetry and the hold zone). 180 = always ready.
     private static final double SHOOT_READY_DEG = 1.0;
     private static final double SHOOT_READY_RAD = Math.toRadians(SHOOT_READY_DEG);
 
@@ -256,18 +308,22 @@ public class TeleMainTurret extends OpMode {
 
     // BLUE preset 0.
     private static final double[][] BLUE0_AIM_ZONES = {
-            {   5,  20, -1.0},   // 5-20 in RIGHT of goal          -> 1 deg right
-            {  20, 999, -2.0},   // more than 20 in RIGHT of goal  -> 2 deg right
+            {-999,-30,6.5},
+            {   -30,  0, 4},   // 5-20 in RIGHT of goal          -> 1 deg righ
+            {0,10,2},
+            {  10, 30, 4.5},   // more than 20 in RIGHT of goal  -> 2 deg right
+            {30,999,6}
     };
+
 
     // BLUE preset 1.
     private static final double[][] BLUE1_AIM_ZONES = {
-            { -10,   0,  7.0},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
-            { -30, -10,  7.0},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
-            {-999, -30,  7.0},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
+            { -10,   0,  5.5},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
+            { -30, -10,  5.5},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
+            {-999, -30,  5},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
             {23, 28,  3.0},   // right side            -> 2 deg left, keep last
-            {28, 999, 2.5},
-            {0, 23, 3}
+            {28, 999, 3},
+            {0, 23, 1}
     };
     private static final double AIM_DEFAULT_DEG = 0.0;
 
@@ -290,7 +346,7 @@ public class TeleMainTurret extends OpMode {
     // Standard compensation: power x (NOMINAL_VOLTAGE / battery). Nominal is 14.0 V (not the usual 12.0)
     // because this robot was tuned on a 14 V battery. Below 14 V power goes up, above 14 V it goes down.
     //   Turret + homing: motor power x scale (capped at 1.0).
-    //   Shooter: FlywheelController divides its volts by batteryVolts itself (no nominal needed).
+    //   Shooter: BangBangController divides its hold volts by batteryVolts itself (no nominal needed).
     private static final double NOMINAL_VOLTAGE = 14.0;
     private static final double VOLT_READ_MS = 250;   // read the battery this often (each read costs loop time)
     private static final double VOLT_FILTER = 0.2;    // 0..1 smoothing, so current spikes don't jerk the scale
@@ -349,15 +405,43 @@ public class TeleMainTurret extends OpMode {
 
     // ── Shooter ──────────────────────────────────────────────────────────────
     private DcMotorEx leftShooter; // single shooter motor "ls"
-    private FlywheelController flywheel; // gains (kS, kV, kP) live in FlywheelController.java
-    private static final double SHOOTER_START_VELOCITY = 1200; // ticks/s at the preset spot
+    // Bang-bang, full power in short bursts (see BangBangController.java). No PID: kS / kV from
+    // FlywheelController.java only set its hold power.
+    private BangBangController flywheel;
+    // FLYWHEEL LOG (TunerLink.java, same format as Shooter Tuner): every TeleOp run writes
+    // /sdcard/FIRST/shooter-logs/tuner_<date>_<time>.csv on the hub, and streams live to "Shooter Sim Beta"
+    // (laptop on the robot Wi-Fi -> Connect to robot). Columns: one S line per loop. Events (E lines): shooter
+    // on/off, trim, R2, feed start, kicks, burst end, every bang-bang mode change.
+    // shortcut: S columns "l2" = turret HOLD, "kP" = 0 (bang-bang has no kP). Revisit if the sim labels matter.
+    private TunerLink link;
+    private String lastFlyMode = "";
+    // Extra log columns after the standard ones (see TunerLink "D," line). Times in ms.
+    //   flyMode 0 OFF 1 FULL 2 BURST 3 HOLD 4 LOW 5 COAST 6 FAULT (+10 = idle cap) | rawPos = Through Bore count
+    //   readMs = encoder read time | dtMs = time the speed was taken over | velOne / velWin = 1-loop / 100 ms speed
+    //   hold = hold power | drive = stick input (0 = robot told to stop) | followerMs / distMs / flyMs /
+    //   telemMs = time spent in follower.update, distance read, flywheel.update, last telemetry.update
+    // AIM VIEW (Shooter Sim "Aim" tab): turretDeg / targetDeg = turret frame | turretFieldDeg = where the shooter
+    //   points on the field | pivotX/Y = turret pivot (in) | goalX/Y = the Hive goal in use | aimOffsetDeg =
+    //   zone + side trim | zoneDeg = AIM_ZONES turn | rightIn = "Goal side" | alliance 0 RED 1 BLUE | preset 0/1.
+    // Every kick also logs a "shot <n> key=value ..." event: the aim at the moment the ball is pushed in.
+    private static final String EXTRA_COLUMNS = "shooterOn,flyMode,rawPos,readMs,dtMs,velOne,velWin,hold,"
+            + "shotDist,shotBase,trim,drive,x,y,headingDeg,turretPower,turretErrDeg,homing,intake,kicks,"
+            + "followerMs,distMs,flyMs,telemMs,"
+            + "turretDeg,targetDeg,turretFieldDeg,pivotX,pivotY,goalX,goalY,aimOffsetDeg,zoneDeg,rightIn,alliance,preset";
+    private int shotCount = 0; // kicks this run (shot numbers in the log)
+    private double telemMs = 0; // telemetry.update() time of the last loop
+    // ticks/s at the preset spot. Shooter Tuner test 2026-12-02: 1200 = over the goal, 1100 = short.
+    // Confirm with a full 4-ball burst on a charged battery.
+    private static final double SHOOTER_START_VELOCITY = 1150;
     // SHOT SPEED TABLE: { inches from the TURRET to the goal, ticks/s }. How to fill it in: see the header.
     // Between two rows the speed is a straight line (that line is the "scale"). Nearer than the nearest row or
     // farther than the farthest row = that row's speed, it never guesses past what was measured.
     // Row order does not matter. One row = the same speed everywhere (how the robot was before this table).
     private static final double[][] SHOT_SPEEDS = {
-            { 39.5, SHOOTER_START_VELOCITY },  // preset spot: 41 in from the robot center = 39.5 from the turret
-            // { 55.0, 1380 },                 // EXAMPLE ONLY, not measured: farthest corner
+            { 39.5, 1150 },  // preset spot: 41 in from the robot center = 39.5 from the turret
+            { 68.0, 1215 },                 // EXAMPLE ONLY, not measured: farthest corner
+            {33,1100},
+            {47,1175}
     };
     static { Arrays.sort(SHOT_SPEEDS, (a, b) -> Double.compare(a[0], b[0])); }
     // Robot on the far side of the goal (preset 0: y above goal y, preset 1: y below goal y) = no real
@@ -367,20 +451,22 @@ public class TeleMainTurret extends OpMode {
     private static final double VELOCITY_STEP = 25; // trim per dpad press
     private static final double VELOCITY_MIN = 0;
     private boolean shooterOn = false;
-    // During a burst: flywheel this far UNDER target -> intake pauses until it is back within READY_TPS.
-    // The tuner's "Last ball" dip is ONE ball. Set this a bit above it: the feed keeps going through a
-    // single-ball dip and pauses when balls stack up. Lower it toward READY_TPS so every ball leaves at
-    // full speed (slower bursts). Never below READY_TPS. 99999 = never pause.
-    private static final double FEED_PAUSE_TPS = 50;
+    // Feed gate: the intake starts feeding once the flywheel is READY, then keeps feeding until R2 is released
+    // (no pause when a ball drops the wheel). Turning the shooter off stops it; back on + READY resumes it.
     private boolean feeding = false;      // intake pushing balls into the flywheel right now
     private boolean burstStarted = false; // flywheel was ready at least once during this R2 hold
+    private final ElapsedTime burstTimer = new ElapsedTime(); // since the first feed of this R2 hold (intake ramp)
 
     private final ElapsedTime gameTimer = new ElapsedTime();
 
     // ── Intake ───────────────────────────────────────────────────────────────
     private DcMotorEx leftIntake, rightIntake;
     private static final double INTAKE_POWER = 1.0;
-    private static final double INTAKE_SHOOT_POWER = 0.8; // while shooting: slower = more time between balls
+    // While shooting the intake ramps from START to END over INTAKE_RAMP_S from the first feed of the burst.
+    // Later balls fall short -> lower END (more time between balls). Burst too slow -> raise START.
+    private static final double INTAKE_SHOOT_START = 0.8;
+    private static final double INTAKE_SHOOT_END = 0.9;
+    private static final double INTAKE_RAMP_S = 1.0;
     private double burstWorstDrop = 0; // biggest "under target" during the last burst, ticks/s (telemetry)
 
     // ── Flower ───────────────────────────────────────────────────────────────
@@ -396,15 +482,39 @@ public class TeleMainTurret extends OpMode {
     private static final double BLOCKER_CLOSED = 1.0;
     private static final double BLOCKER_OPEN = 0.6;
 
-    // KICKER: DOWN at all times. One kick per R2 press: KICK_DELAY_MS after R2 goes down it goes UP,
-    // KICK_UP_MS later back DOWN. Release and press R2 again for another kick.
+    // KICKER: DOWN at all times except during a kick.
+    //   While R2 is held, from KICK_DELAY_MS after the press: kick every time "distance" reads MORE than
+    //   KICK_MIN_DIST_IN. A kick = UP for KICK_UP_MS, always finished (releasing R2 does not cut it short),
+    //   then KICK_DOWN_MS back DOWN before the next kick may start.
+    //   No "distance" sensor in the config = ONE kick per R2 press at KICK_DELAY_MS (timer only).
+    //   "distance" is read only while a kick is allowed: each read is slow and costs loop time.
+    // Comes down before reaching the top -> raise KICK_UP_MS. Next kick starts before it is fully down ->
+    // raise KICK_DOWN_MS.
     private Servo kicker;
+    private DistanceSensor distance; // "distance", null = not in the config
     private static final double KICKER_DOWN = 0.550;
     private static final double KICKER_UP = 0.850;
-    private static final long KICK_DELAY_MS = 250;
-    private static final long KICK_UP_MS = 50;
-    private final ElapsedTime kickTimer = new ElapsedTime();
+    private static final long KICK_DELAY_MS = 250;  // from the R2 press to the first possible kick
+    private static final long KICK_UP_MS = 250;     // time UP per kick (servo travel ~200 ms + 50 ms hold)
+    private static final long KICK_DOWN_MS = 250;   // time back DOWN after a kick before the next one
+    private static final double KICK_MIN_DIST_IN = 3.1;  // was 3.0: kicked too early
+    // After "distance" first reads more than KICK_MIN_DIST_IN, wait this long before the kick starts
+    // (kicked too early). Still early -> raise it. Ball gone before the kick -> lower it.
+    private static final long KICK_WAIT_MS = 100;
+    // KICK WAITS FOR THE WHEEL (2026-12-04 logs: kicks landed -63..+42 from target; the low ones were kicked
+    // while the wheel was still recovering from the last ball, which takes ~0.1 s). A seen ball is kicked only
+    // once the wheel is within KICK_READY_TPS of its target. Burst too slow -> raise it. Shots vary -> lower it.
+    private static final double KICK_READY_TPS = 25;
+    // "distance" readings above this are sensor errors (2026-12-04: reads of 2580 in that took 200 ms each and
+    // fired false kicks). Ignored. If they show up in the log ("distance BAD"), check the sensor's I2C cable.
+    private static final double DIST_MAX_VALID_IN = 100;
+    private double kickSeenMs = -1;      // kickTimer ms when "distance" went over KICK_MIN_DIST_IN, -1 = not yet
+    private final ElapsedTime kickTimer = new ElapsedTime();   // since the R2 press
+    private final ElapsedTime kickUpTimer = new ElapsedTime(); // since the last kick started
     private boolean lastShooting = false;
+    private boolean kickUp = false;      // a kick is in progress (kicker UP)
+    private int kicksThisPress = 0;      // kicks since the last R2 press (telemetry, and timer-only mode)
+    private double lastDistIn = -1;      // last "distance" reading, -1 = not read this press
 
     // ── Prism ────────────────────────────────────────────────────────────────
     private GoBildaPrismDriver prism;
@@ -416,11 +526,16 @@ public class TeleMainTurret extends OpMode {
     private double loopMs = 0;
 
     // ── Rising-edge flags ────────────────────────────────────────────────────
-    private boolean lastB, lastX1, lastRB1, lastL2;
+    private boolean lastB, lastX1, lastRB1, lastL2, lastX2;
     private boolean lastDpadUp, lastDpadLeft, lastDpadRight;
     private boolean lastY2;
 
     // ── Helpers ──────────────────────────────────────────────────────────────
+    /** Start of TeleOp: where the auton parked, on this alliance's side. */
+    private Pose startPose() {
+        return alliance == Alliance.RED ? RED_TELEOP_START : BLUE_TELEOP_START;
+    }
+
     private Pose resetPose() {
         return (alliance == Alliance.RED ? RED_RESET_POSES : BLUE_RESET_POSES)[presetIndex];
     }
@@ -455,6 +570,17 @@ public class TeleMainTurret extends OpMode {
         return -1;
     }
 
+    /** "from:to:turn;from:to:turn" (empty rows skipped), for the "aim zones" log event. */
+    private static String zonesText(double[][] zones) {
+        StringBuilder sb = new StringBuilder();
+        for (double[] z : zones) {
+            if (z[0] == 0 && z[1] == 0 && z[2] == 0) continue;
+            if (sb.length() > 0) sb.append(';');
+            sb.append(String.format(java.util.Locale.US, "%.1f:%.1f:%.2f", z[0], z[1], z[2]));
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
+    }
+
     private static double wrap(double a) {
         return Math.atan2(Math.sin(a), Math.cos(a));
     }
@@ -469,6 +595,12 @@ public class TeleMainTurret extends OpMode {
 
     private static double deadzone(double v) {
         return Math.abs(v) < DRIVE_DEADZONE ? 0 : v;
+    }
+
+    /** Intake power while feeding a burst: START, ramping to END over INTAKE_RAMP_S from the first feed. */
+    static double shootIntakePower(double secondsSinceFirstFeed) {
+        double t = clamp(secondsSinceFirstFeed / INTAKE_RAMP_S, 0, 1);
+        return INTAKE_SHOOT_START + t * (INTAKE_SHOOT_END - INTAKE_SHOOT_START);
     }
 
     /** Encoder reading in radians, before the offset. */
@@ -589,6 +721,22 @@ public class TeleMainTurret extends OpMode {
         return clamp(power * voltScale, -1.0, 1.0);
     }
 
+    /**
+     * Starts the homing sequence (servo up -> left to the touch sensor = zero -> servo down -> tracking).
+     * Used on PLAY and on gamepad 1 X. The turret is not aimed until it is DONE; L2 kill aborts it.
+     */
+    private void startHoming() {
+        lastTarget = turretAngleRad();
+        errInt = 0;
+        holding = false;
+        homeFailed = false;
+        homeEndReason = "not finished yet";
+        touchEverPressed = false;
+        zeroSetAtSec = -1;
+        updateVoltScale(true); // real battery reading before homing starts
+        nextHomeStep(HomeStep.SERVO_UP);
+    }
+
     private void nextHomeStep(HomeStep step) {
         homeStep = step;
         homeTimer.reset();
@@ -660,7 +808,7 @@ public class TeleMainTurret extends OpMode {
         follower = Constants.create(hardwareMap);
         alliance = Alliance.RED;
         presetIndex = 0;
-        follower.setPose(resetPose());
+        follower.setPose(startPose());
 
         prism = hardwareMap.get(GoBildaPrismDriver.class, "prism");
         prism.loadAnimationsFromArtboard(GoBildaPrismDriver.Artboard.ARTBOARD_0);
@@ -675,8 +823,10 @@ public class TeleMainTurret extends OpMode {
         homed = false;
 
         leftShooter = hardwareMap.get(DcMotorEx.class, "ls");
-        leftShooter.setDirection(DcMotorSimple.Direction.FORWARD);
-        flywheel = new FlywheelController(leftShooter); // RUN_WITHOUT_ENCODER + FLOAT, power 0
+        leftShooter.setDirection(DcMotorSimple.Direction.REVERSE); // 2026-12-04: FORWARD spun the wheel backwards
+        flywheel = new BangBangController(leftShooter); // RUN_WITHOUT_ENCODER + FLOAT, power 0
+        link = new TunerLink(); // flywheel log file + live laptop view (see FLYWHEEL LOG above)
+        link.extraColumns(EXTRA_COLUMNS);
 
         leftIntake = hardwareMap.get(DcMotorEx.class, "li");
         rightIntake = hardwareMap.get(DcMotorEx.class, "ri");
@@ -699,6 +849,7 @@ public class TeleMainTurret extends OpMode {
 
         kicker = hardwareMap.get(Servo.class, "kicker");
         kicker.setPosition(KICKER_DOWN);
+        distance = hardwareMap.tryGet(DistanceSensor.class, "distance"); // null = one timed kick per R2 press
 
         homeServo = hardwareMap.get(Servo.class, HOME_SERVO_NAME);
         homeTouch = hardwareMap.get(TouchSensor.class, HOME_TOUCH_NAME);
@@ -706,6 +857,8 @@ public class TeleMainTurret extends OpMode {
 
         telemetry.addLine("Gamepad 1: dpad UP = RED, dpad DOWN = BLUE");
         telemetry.addLine("Turret homes on PLAY: left to touch sensor (= 0), servo down, then tracking");
+        telemetry.addData("Kicker distance sensor", distance != null ? "found"
+                : "MISSING - one timed kick per R2 press");
         telemetry.update();
     }
 
@@ -713,11 +866,11 @@ public class TeleMainTurret extends OpMode {
     public void init_loop() {
         if (gamepad1.dpad_up) alliance = Alliance.RED;
         if (gamepad1.dpad_down) alliance = Alliance.BLUE;
-        follower.setPose(resetPose());
+        follower.setPose(startPose());
 
         telemetry.addData("Alliance", alliance);
         telemetry.addData("Start pose", "x=%.1f y=%.1f h=%.0f deg",
-                resetPose().x(), resetPose().y(), Math.toDegrees(resetPose().heading()));
+                startPose().x(), startPose().y(), Math.toDegrees(startPose().heading()));
         // LIMIT FINDER: turn the turret by hand to each hard stop and read the angle.
         double angle = Math.toDegrees(turretAngleRad());
         seenMinDeg = Math.min(seenMinDeg, angle);
@@ -725,21 +878,19 @@ public class TeleMainTurret extends OpMode {
         telemetry.addData("Turret angle", "%.1f deg   raw ticks %d", angle, turret.getCurrentPosition());
         telemetry.addData("Lowest / highest seen", "%.1f / %.1f deg", seenMinDeg, seenMaxDeg);
         telemetry.addData("Touch sensor", homeTouch.isPressed() ? "PRESSED" : "not pressed");
+        telemetry.addData("Kicker distance sensor", distance != null ? "found"
+                : "MISSING - one timed kick per R2 press");
         telemetry.update();
     }
 
     @Override
     public void start() {
-        follower.setPose(resetPose());
+        follower.setPose(startPose());
         lastWanted = wantedTurretAngle(follower.pose(), goal()[0], goal()[1]);
-        lastTarget = turretAngleRad();
-        errInt = 0;
-        homeFailed = false;
-        homeEndReason = "not finished yet";
-        touchEverPressed = false;
-        zeroSetAtSec = -1;
-        updateVoltScale(true); // real battery reading before homing starts
-        nextHomeStep(HomeStep.SERVO_UP);
+        startHoming();
+        // The AIM_ZONES tables in this build, so the Aim view can start editing from them.
+        link.event("aim zones RED0 " + zonesText(RED0_AIM_ZONES) + " RED1 " + zonesText(RED1_AIM_ZONES)
+                + " BLUE0 " + zonesText(BLUE0_AIM_ZONES) + " BLUE1 " + zonesText(BLUE1_AIM_ZONES));
         gameTimer.reset();
         dtTimer.reset();
         loopTimer.reset();
@@ -757,7 +908,13 @@ public class TeleMainTurret extends OpMode {
         boolean b = gamepad1.b, x1 = gamepad1.x, rb1 = gamepad1.right_bumper;
         boolean l2 = gamepad1.left_trigger > TRIGGER_THRESHOLD;
         if (b && !lastB) presetIndex = 1 - presetIndex;
-        if (x1 && !lastX1) follower.setPose(resetPose());
+        if (x1 && !lastX1) follower.setPose(resetPose()); // X = wall pose reset
+        boolean x2 = gamepad2.x;
+        if (x2 && !lastX2) { // gamepad 2 X = re-home the turret (same homing as PLAY)
+            startHoming();
+            link.event("gamepad2 X: turret re-homing");
+        }
+        lastX2 = x2;
         if (rb1 && !lastRB1) aimOn = !aimOn;
         if (l2 && !lastL2) turretKilled = !turretKilled; // L2 = turret kill switch
         lastB = b; lastX1 = x1; lastRB1 = rb1; lastL2 = l2;
@@ -767,7 +924,11 @@ public class TeleMainTurret extends OpMode {
         follower.manual(deadzone(-gamepad1.left_stick_y),
                 -deadzone(gamepad1.left_stick_x),
                 -deadzone(gamepad1.right_stick_x));
+        long followerNs = System.nanoTime();
         follower.update();
+        double followerMs = (System.nanoTime() - followerNs) / 1e6;
+        double driveInput = Math.abs(deadzone(gamepad1.left_stick_y)) + Math.abs(deadzone(gamepad1.left_stick_x))
+                + Math.abs(deadzone(gamepad1.right_stick_x));
 
         // ── Turret ───────────────────────────────────────────────────────
         Pose pose = follower.pose();
@@ -785,7 +946,8 @@ public class TeleMainTurret extends OpMode {
         // Side correction from this alliance's AIM_ZONES table (first matching row wins).
         double rightIn = rightOfGoalIn(pose);
         int zoneIdx = aimZoneIndex(rightIn);
-        double sideOffset = Math.toRadians(zoneIdx >= 0 ? aimZones()[zoneIdx][2] : AIM_DEFAULT_DEG);
+        double zoneDeg = zoneIdx >= 0 ? aimZones()[zoneIdx][2] : AIM_DEFAULT_DEG;
+        double sideOffset = Math.toRadians(zoneDeg);
         // Per-preset side trim (blends from the left value to the right value across the goal center).
         double[] trim = (alliance == Alliance.RED ? RED_SIDE_TRIM : BLUE_SIDE_TRIM)[presetIndex];
         double t = clamp((rightIn + TRIM_BLEND_IN) / (2 * TRIM_BLEND_IN), 0, 1); // 0 = left, 1 = right
@@ -889,9 +1051,9 @@ public class TeleMainTurret extends OpMode {
 
         // ── Shooter mode (gamepad 2 dpad) ────────────────────────────────
         boolean dUp = gamepad2.dpad_up, dLeft = gamepad2.dpad_left, dRight = gamepad2.dpad_right;
-        if (dUp && !lastDpadUp) shooterOn = !shooterOn;
-        if (dRight && !lastDpadRight) shooterTrim += VELOCITY_STEP;
-        if (dLeft && !lastDpadLeft) shooterTrim -= VELOCITY_STEP;
+        if (dUp && !lastDpadUp) { shooterOn = !shooterOn; link.event("shooter " + (shooterOn ? "ON" : "OFF")); }
+        if (dRight && !lastDpadRight) { shooterTrim += VELOCITY_STEP; link.event("trim " + shooterTrim); }
+        if (dLeft && !lastDpadLeft) { shooterTrim -= VELOCITY_STEP; link.event("trim " + shooterTrim); }
         lastDpadUp = dUp; lastDpadRight = dRight; lastDpadLeft = dLeft;
 
         // Speed for the distance to the goal right now, plus the operator's trim.
@@ -904,38 +1066,96 @@ public class TeleMainTurret extends OpMode {
 
         String shooterMode = shooterOn ? "ON" : "OFF";
         flywheel.setTarget(shooterOn ? shooterTarget : 0);
+        flywheel.setShooting(shooting); // R2 held = full power allowed; otherwise capped (BangBangController)
+        long flyNs = System.nanoTime();
         flywheel.update(batteryVolts); // batteryVolts was refreshed by updateVoltScale above
+        double flyMs = (System.nanoTime() - flyNs) / 1e6;
         double flyErr = flywheel.getError(); // + = slower than target
-        boolean flywheelReady = shooterOn && Math.abs(flyErr) <= FlywheelController.READY_TPS;
+        boolean flywheelReady = shooterOn && Math.abs(flyErr) <= BangBangController.READY_TPS;
+        String flyMode = flywheel.getMode();
+        if (!flyMode.equals(lastFlyMode)) {
+            link.event(String.format(java.util.Locale.US, "mode %s vel %.0f target %.0f",
+                    flyMode, flywheel.getVelocity(), flywheel.getTarget()));
+            lastFlyMode = flyMode;
+        }
+        if (shooting != lastShooting) link.event(shooting ? "R2 pressed" : String.format(java.util.Locale.US,
+                "R2 released, burst worst drop %.0f, kicks %d", burstWorstDrop, kicksThisPress));
 
         // ── SHOOT (held) ─────────────────────────────────────────────────
-        // Feed gate: start only at speed; pause if a shot drops the flywheel more than FEED_PAUSE_TPS.
+        // Feed gate: start only at speed, then keep feeding until R2 is released, however far a ball drops
+        // the wheel (no mid-burst pause). Shooter turned off stops the feed; back on + READY resumes it.
         if (!shooting) {
             feeding = false;
             burstStarted = false;
         } else if (feeding) {
-            if (!shooterOn || flyErr > FEED_PAUSE_TPS) feeding = false;
+            // Stall (jammed ball): stop pushing more balls in. Release R2 to clear it.
+            if (!shooterOn || flywheel.isStalled()) feeding = false;
         } else if (flywheelReady) {
-            if (!burstStarted) burstWorstDrop = 0; // new burst
+            if (!burstStarted) { burstWorstDrop = 0; burstTimer.reset(); } // new burst
             feeding = true;
+            link.event(String.format(java.util.Locale.US, "feed start target %.0f vel %.0f battery %.2f",
+                    flywheel.getTarget(), flywheel.getVelocity(), batteryVolts));
             burstStarted = true;
         }
         if (feeding) burstWorstDrop = Math.max(burstWorstDrop, flyErr);
 
-        if (shooting && !lastShooting) kickTimer.reset();
+        // ── Kicker (see the KICKER notes in the fields) ──────────────────
+        if (shooting && !lastShooting) { kickTimer.reset(); kicksThisPress = 0; lastDistIn = -1; kickSeenMs = -1; }
         lastShooting = shooting;
-        // UP only inside the window [KICK_DELAY_MS, KICK_DELAY_MS + KICK_UP_MS) after R2 was pressed.
+        if (!shooting) kickSeenMs = -1; // R2 released: a waiting kick is cancelled (a started one still finishes)
         double kickMs = kickTimer.milliseconds();
-        boolean kickReady = shooting && kickMs >= KICK_DELAY_MS && kickMs < KICK_DELAY_MS + KICK_UP_MS;
+        // A started kick always finishes its full UP time, whatever R2 does.
+        if (kickUp && kickUpTimer.milliseconds() >= KICK_UP_MS) kickUp = false;
+        // Back down long enough since the last kick (the timer has run since INIT before the first kick).
+        boolean kickRested = !kickUp && kickUpTimer.milliseconds() >= KICK_UP_MS + KICK_DOWN_MS;
+        boolean kickAllowed = shooting && kickMs >= KICK_DELAY_MS && kickRested;
+        // Slow I2C read: only while a kick is allowed and not already waiting, never during a kick.
+        double distMs = 0;
+        if (kickAllowed && distance != null && kickSeenMs < 0) {
+            long distNs = System.nanoTime();
+            lastDistIn = distance.getDistance(DistanceUnit.INCH);
+            distMs = (System.nanoTime() - distNs) / 1e6;
+            if (!(lastDistIn <= DIST_MAX_VALID_IN)) { // sensor error (also NaN): not a ball
+                link.event(String.format(java.util.Locale.US, "distance BAD %.1f in, read took %.0f ms",
+                        lastDistIn, distMs));
+            } else if (lastDistIn > KICK_MIN_DIST_IN) {
+                kickSeenMs = kickMs; // over 3.1 in: kick KICK_WAIT_MS from now (once the wheel is ready)
+            }
+        }
+        // Wheel at speed and not stalled: a seen ball waits here until it is.
+        boolean wheelReadyForKick = shooterOn && !flywheel.isStalled() && Math.abs(flyErr) <= KICK_READY_TPS;
+        boolean kickNow = kickAllowed && wheelReadyForKick && (distance != null
+                ? kickSeenMs >= 0 && kickMs >= kickSeenMs + KICK_WAIT_MS // sensor: 100 ms after it read > 3.1 in
+                : kicksThisPress == 0);                                  // no sensor: one timed kick per press
+        if (kickNow) {
+            kickUp = true;
+            kickUpTimer.reset();
+            kicksThisPress++;
+            kickSeenMs = -1;
+            link.event(String.format(java.util.Locale.US, "kick %d at %.0f ms after R2, distance %.2f in, vel %.0f",
+                    kicksThisPress, kickMs, lastDistIn, flywheel.getVelocity()));
+            // Aim snapshot for the Aim view, taken this loop, just before the kicker pushes the ball in.
+            double[] pv = turretPivot(pose);
+            link.event(String.format(java.util.Locale.US,
+                    "shot %d x=%.2f y=%.2f h=%.2f pivotX=%.2f pivotY=%.2f turret=%.2f target=%.2f err=%.2f"
+                            + " turretField=%.2f goalX=%.2f goalY=%.2f dist=%.1f offset=%.2f zone=%.2f zoneRow=%d"
+                            + " right=%.1f alliance=%s preset=%d tracking=%d vel=%.0f flyTarget=%.0f battery=%.2f",
+                    ++shotCount, pose.x(), pose.y(), Math.toDegrees(pose.heading()), pv[0], pv[1],
+                    Math.toDegrees(current), Math.toDegrees(target), Math.toDegrees(err),
+                    Math.toDegrees(wrap(pose.heading() + current + TURRET_ZERO_OFFSET_RAD)), g0[0], g0[1], shotDist,
+                    Math.toDegrees(sideOffset), zoneDeg, zoneIdx + 1, rightIn, alliance, presetIndex,
+                    tracking ? 1 : 0, flywheel.getVelocity(), flywheel.getTarget(), batteryVolts));
+        }
+        boolean kickReady = kickUp;
         kicker.setPosition(kickReady ? KICKER_UP : KICKER_DOWN);
 
         double intakePower;
         String intakeMode;
         if (shooting) {
-            intakePower = feeding ? INTAKE_SHOOT_POWER : 0;
-            intakeMode = feeding ? "SHOOT-FEED"
+            intakePower = feeding ? shootIntakePower(burstTimer.seconds()) : 0;
+            intakeMode = feeding ? String.format("SHOOT-FEED %.2f", intakePower)
                     : !shooterOn ? "WAITING - shooter OFF (G2 dpad up)" : "WAITING FOR FLYWHEEL";
-            // Stays open for the rest of the hold once opened, so a recovery pause does not flap the servo.
+            // Stays open for the rest of the hold once opened.
             blocker.setPosition(burstStarted ? BLOCKER_OPEN : BLOCKER_CLOSED);
         } else {
             if (gamepad2.a) {
@@ -961,12 +1181,36 @@ public class TeleMainTurret extends OpMode {
         }
         lastY2 = y2;
 
+        // ── Flywheel log: one sample per loop (TunerLink queues it; disk/Wi-Fi work is on its own thread) ──
+        link.sample(flywheel.getTarget(), flywheel.getVelocity(), flyErr, flywheel.getPower(), batteryVolts,
+                flywheelReady, feeding, shooting && burstStarted, kickUp, shooting, holding, lastDistIn,
+                FlywheelController.kS, FlywheelController.kV, 0, loopMs,
+                shooterOn ? 1 : 0, flywheel.getModeCode(), flywheel.getRawPos(), flywheel.getReadMs(),
+                flywheel.getDtMs(), flywheel.getVelOneLoop(), flywheel.getVelWindow(), flywheel.getHold(),
+                shotDist, shotBase, shooterTrim, driveInput, pose.x(), pose.y(), Math.toDegrees(pose.heading()),
+                POWER_SIGN * sentPower, Math.toDegrees(err), homing ? 1 : 0, intakePower, kicksThisPress,
+                followerMs, distMs, flyMs, telemMs,
+                Math.toDegrees(current), Math.toDegrees(target),
+                Math.toDegrees(wrap(pose.heading() + current + TURRET_ZERO_OFFSET_RAD)),
+                turretPivot(pose)[0], turretPivot(pose)[1], g0[0], g0[1], Math.toDegrees(sideOffset), zoneDeg,
+                rightIn, alliance == Alliance.RED ? 0 : 1, presetIndex);
+
         // ── Telemetry ────────────────────────────────────────────────────
+        telemetry.addData("Laptop link", link.status());
+        telemetry.addData("BB speed", "used %.0f (%s)  1-loop %.0f  100ms %.0f  over %.1f ms",
+                flywheel.getVelocity(), flywheel.isShooting() ? "1-loop" : "100ms",
+                flywheel.getVelOneLoop(), flywheel.getVelWindow(), flywheel.getDtMs());
+        telemetry.addData("BB encoder", "raw %d  read %.2f ms  hold power %.3f",
+                flywheel.getRawPos(), flywheel.getReadMs(), flywheel.getHold());
+        telemetry.addData("Loop parts", "follower %.1f  flywheel %.1f  distance %.1f  telemetry %.1f ms",
+                followerMs, flyMs, distMs, telemMs);
         double[] g = goal();
         telemetry.addData("Loop time", "%.1f ms", loopMs);
         telemetry.addData("Shooter", "%s target=%.0f actual=%.0f err=%+.0f power=%.2f %s",
                 shooterMode, flywheel.getTarget(), flywheel.getVelocity(), flyErr, flywheel.getPower(),
                 flywheelReady ? "(READY)" : "");
+        telemetry.addData("Flywheel control", "BANG-BANG %s  (pulse %.0f ms)", flywheel.getMode(),
+                BangBangController.PULSE_MS);
         telemetry.addData("Last burst worst drop", "%.0f ticks/s under target", burstWorstDrop);
         double maxNow = FlywheelController.maxReachable(batteryVolts);
         telemetry.addData("Shooter set velocity", "%.0f = table %.0f %+.0f trim%s  (battery can hold %.0f)%s",
@@ -974,14 +1218,23 @@ public class TeleMainTurret extends OpMode {
                 shooterTarget > maxNow ? "  !! TOO HIGH FOR THIS BATTERY" : "");
         telemetry.addData("Table row here", "{ %.1f, %.0f },", shotDist, shooterTarget); // copy into SHOT_SPEEDS
         telemetry.addData("Shooting", shooting ? "YES (G2 R2)" : "no");
-        if (shooting) {
-            telemetry.addData("Kick delay", "%.0f / %d ms %s",
-                    Math.min(kickTimer.milliseconds(), KICK_DELAY_MS), KICK_DELAY_MS,
-                    kickReady ? "(UP)" : kickMs < KICK_DELAY_MS ? "(waiting)" : "(done, release R2 to re-arm)");
+        if (shooting || kickUp) {
+            String kickText;
+            if (kickUp) kickText = "UP (kick " + kicksThisPress + " this press)";
+            else if (kickMs < KICK_DELAY_MS) kickText = String.format("waiting %.0f / %d ms", kickMs, KICK_DELAY_MS);
+            else if (!kickRested) kickText = "coming back DOWN";
+            else if (distance == null) kickText = "done (timer only: release R2 to kick again)";
+            else if (kickSeenMs >= 0) kickText = String.format("ball seen (%.2f in): kicking in %.0f ms%s",
+                    lastDistIn, Math.max(0, kickSeenMs + KICK_WAIT_MS - kickMs),
+                    wheelReadyForKick ? "" : "  (WAITING FOR WHEEL)");
+            else kickText = String.format("ready: kicks when distance > %.1f in (reads %.2f), %d kicks this press",
+                        KICK_MIN_DIST_IN, lastDistIn, kicksThisPress);
+            telemetry.addData("Kick", kickText);
         }
         telemetry.addData("Intake", intakeMode);
         telemetry.addData("Blocker", shooting && burstStarted ? "OPEN" : "CLOSED");
-        telemetry.addData("Kicker", kickReady ? "UP" : "DOWN");
+        telemetry.addData("Kicker", "%s  %s", kickReady ? "UP" : "DOWN",
+                distance != null ? "(distance sensor)" : "(timer only: no distance sensor)");
         telemetry.addData("Flower", flowerUp ? "UP" : "DOWN");
         telemetry.addLine("---");
         telemetry.addData("Alliance / preset", "%s #%d  goal=(%.0f, %.0f)", alliance, presetIndex, g[0], g[1]);
@@ -1025,7 +1278,9 @@ public class TeleMainTurret extends OpMode {
         telemetry.addData("Ticks since seek start", "%d", turret.getCurrentPosition() - seekStartTicks);
         telemetry.addData("Offset", "%.1f deg   HOME_SWITCH_DEG=%.1f", Math.toDegrees(turretOffsetRad), HOME_SWITCH_DEG);
         telemetry.addData("Killed (L2)", turretKilled ? "YES" : "no");
+        long telemNs = System.nanoTime();
         telemetry.update();
+        telemMs = (System.nanoTime() - telemNs) / 1e6;
     }
 
     @Override
@@ -1038,5 +1293,6 @@ public class TeleMainTurret extends OpMode {
         setFlowerPosition(FLOWER_DOWN);
         blocker.setPosition(BLOCKER_CLOSED);
         if (kicker != null) kicker.setPosition(KICKER_DOWN);
+        if (link != null) link.close(); // flushes the log file and frees port 8765 for the next run
     }
 }
