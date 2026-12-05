@@ -123,6 +123,8 @@ package org.firstinspires.ftc.teamcode.TeleOps;
 import com.pedropathing.api.PoseFactory;
 import com.pedropathing.follower.Follower;
 import com.pedropathing.math.Pose;
+import com.pedropathing.math.Velocity;
+import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
@@ -181,6 +183,10 @@ public class TeleMainTurret extends OpMode {
     // ── Drive ────────────────────────────────────────────────────────────────
     private Follower follower;
     private static final double DRIVE_DEADZONE = 0.05;
+    // PEDRO HOLD: sticks released and slower than these -> follower.hold() keeps the robot on that spot.
+    private static final double HOLD_MAX_SPEED_IN_S = 2.0;
+    private static final double HOLD_MAX_TURN_DEG_S = 5.0;
+    private boolean holdingPose = false;
 
     // ── Turret tuning ────────────────────────────────────────────────────────
     private static final String TURRET_MOTOR = "turret";
@@ -216,7 +222,7 @@ public class TeleMainTurret extends OpMode {
     private static final double PIVOT_Y_IN = -0.125;
 
     // Swings side to side before settling = too little damping: lower kP / raise kD.
-    private static final double kP = 3.0;    // power per rad of error
+    private static final double kP = 2.0;    // power per rad of error. Was 3.0: swung +-15 deg at full power.
     // Power per rad/s of (target speed - turret speed). Brakes the swing WITHOUT fighting tracking.
     private static final double kD = 0.20;
     // Feedforward: power per rad/s of target speed. Pure feedforward now (kD no longer cancels it).
@@ -270,11 +276,13 @@ public class TeleMainTurret extends OpMode {
     // While SHOOTING (gamepad 2 R2) the hold lets the turret be knocked this far before
     // it corrects, and the breakaway kick is off. Still shakes while shooting -> raise to 3.0.
     // Balls drift off target during a burst -> lower to 1.5.
-    private static final double SHOOT_HOLD_EXIT_RAD = Math.toRadians(2.0);
+    // Was 2.0: log showed shots push it to 2 deg, then the 0.24 push throws it past to -0.6 (a wobble each shot).
+    private static final double SHOOT_HOLD_EXIT_RAD = Math.toRadians(1.2);
     private static final double HOLD_MAX_SPEED_RAD = Math.toRadians(5);      // rad/s: slower = settled
     private static final double HOLD_MAX_GOAL_RATE_RAD = Math.toRadians(5);  // rad/s: goal moving faster = no hold
     // Turret speed smoothing, 0..1 (higher = less smoothing). Lower it if vibration still shows in the speed.
-    private static final double SPEED_FILTER = 0.3;
+    // Was 0.3: too much lag, so kD braked late and the turret swung +-15 deg (log 2026-12-04).
+    private static final double SPEED_FILTER = 0.6;
 
     // ── Side aim correction: ADJUSTABLE ZONES (one table per alliance) ──────
     // Each row = { fromIn, toIn, turnDeg }. A row applies when  fromIn <= rightOfGoalIn < toIn.
@@ -383,7 +391,7 @@ public class TeleMainTurret extends OpMode {
     private static final double HOME_POWER = 0.6;         // homing power at NOMINAL_VOLTAGE (+ = left)
     // HOME OFFSET: the REAL zero is this many ticks from the touch-sensor spot. Average of 6 runs:
     // -275, -250, -265, -244, -255, -233 -> -254 (about -7.0 deg, spread +-21 ticks = +-0.6 deg).
-    private static final int REAL_ZERO_TICKS_FROM_HOME = -404;
+    private static final int REAL_ZERO_TICKS_FROM_HOME = -155;
     private static final double HOME_SWITCH_RAD = -ENCODER_SIGN * REAL_ZERO_TICKS_FROM_HOME / TICKS_PER_RAD;
     private static final double HOME_SWITCH_DEG = Math.toDegrees(HOME_SWITCH_RAD);
     private static final double HOME_SERVO_MS = 300;      // wait for the servo to move (up and down)
@@ -629,11 +637,16 @@ public class TeleMainTurret extends OpMode {
      * Done in software (offset from the current raw ticks), so it works no matter where the turret was at INIT.
      */
     private void zeroTurretHere() {
-        homeRawTicks = turret.getCurrentPosition();
-        turretOffsetRad = HOME_SWITCH_RAD - rawTurretRad();
-        lastTarget = HOME_SWITCH_RAD;
-        errInt = 0;
+        zeroFromTouchRaw(turret.getCurrentPosition());
+    }
+
+    /** The touch sensor was hit at raw count touchRaw (now, or in the auto): sets the turret zero from it. */
+    private void zeroFromTouchRaw(int touchRaw) {
+        homeRawTicks = touchRaw;
+        turretOffsetRad = HOME_SWITCH_RAD - ENCODER_SIGN * touchRaw / TICKS_PER_RAD;
         lastMoveDir = 1; // homing turns + (left), the direction BACKLASH is measured from
+        lastTarget = turretAngleRad();
+        errInt = 0;
         homed = true;
         zeroSetAtSec = gameTimer.seconds();
     }
@@ -805,6 +818,10 @@ public class TeleMainTurret extends OpMode {
     // ═════════════════════════════════════════════════════════════════════════
     @Override
     public void init() {
+        // Bulk reads: one read per hub per loop instead of one per sensor. Loop was 37 ms, which made the turret shake.
+        for (LynxModule hub : hardwareMap.getAll(LynxModule.class)) {
+            hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
+        }
         follower = Constants.create(hardwareMap);
         alliance = Alliance.RED;
         presetIndex = 0;
@@ -821,6 +838,11 @@ public class TeleMainTurret extends OpMode {
         homeRawTicks = turret.getCurrentPosition();
         turretOffsetRad = TURRET_START_RAD - rawTurretRad(); // fallback only (homing failed): INIT spot = 0
         homed = false;
+        // AUTO HAND-OFF: AutoPath homed the turret this app run -> use its touch-sensor count, no homing on PLAY.
+        if (org.firstinspires.ftc.teamcode.AutoPath.turretTouchValid) {
+            zeroFromTouchRaw(org.firstinspires.ftc.teamcode.AutoPath.turretTouchRaw);
+            homeEndReason = "zero from AutoPath (no homing). Gamepad 2 X re-homes.";
+        }
 
         leftShooter = hardwareMap.get(DcMotorEx.class, "ls");
         leftShooter.setDirection(DcMotorSimple.Direction.REVERSE); // 2026-12-04: FORWARD spun the wheel backwards
@@ -887,7 +909,8 @@ public class TeleMainTurret extends OpMode {
     public void start() {
         follower.setPose(startPose());
         lastWanted = wantedTurretAngle(follower.pose(), goal()[0], goal()[1]);
-        startHoming();
+        if (!homed) startHoming(); // homed = zero handed over from AutoPath: track right away
+        else lastTarget = turretAngleRad();
         // The AIM_ZONES tables in this build, so the Aim view can start editing from them.
         link.event("aim zones RED0 " + zonesText(RED0_AIM_ZONES) + " RED1 " + zonesText(RED1_AIM_ZONES)
                 + " BLUE0 " + zonesText(BLUE0_AIM_ZONES) + " BLUE1 " + zonesText(BLUE1_AIM_ZONES));
@@ -908,7 +931,7 @@ public class TeleMainTurret extends OpMode {
         boolean b = gamepad1.b, x1 = gamepad1.x, rb1 = gamepad1.right_bumper;
         boolean l2 = gamepad1.left_trigger > TRIGGER_THRESHOLD;
         if (b && !lastB) presetIndex = 1 - presetIndex;
-        if (x1 && !lastX1) follower.setPose(resetPose()); // X = wall pose reset
+        if (x1 && !lastX1) { follower.setPose(resetPose()); holdingPose = false; } // X = wall pose reset (re-hold at the new pose)
         boolean x2 = gamepad2.x;
         if (x2 && !lastX2) { // gamepad 2 X = re-home the turret (same homing as PLAY)
             startHoming();
@@ -921,14 +944,26 @@ public class TeleMainTurret extends OpMode {
 
         // ── Drive ────────────────────────────────────────────────────────
         // Pedro: +lateral = left, +turn = CCW. Sticks are + to the right, so negate.
-        follower.manual(deadzone(-gamepad1.left_stick_y),
-                -deadzone(gamepad1.left_stick_x),
-                -deadzone(gamepad1.right_stick_x));
+        double driveInput = Math.abs(deadzone(gamepad1.left_stick_y)) + Math.abs(deadzone(gamepad1.left_stick_x))
+                + Math.abs(deadzone(gamepad1.right_stick_x));
+        // Sticks let go and the robot has slowed down -> Pedro holds that spot (nobody can push it off).
+        // Any stick input goes straight back to manual driving.
+        Velocity rv = follower.velocity();
+        if (driveInput > 0) {
+            holdingPose = false;
+            follower.manual(deadzone(-gamepad1.left_stick_y),
+                    -deadzone(gamepad1.left_stick_x),
+                    -deadzone(gamepad1.right_stick_x));
+        } else if (!holdingPose && Math.hypot(rv.vx, rv.vy) < HOLD_MAX_SPEED_IN_S
+                && Math.abs(Math.toDegrees(rv.omega)) < HOLD_MAX_TURN_DEG_S) {
+            holdingPose = true;
+            follower.hold(follower.pose());
+        } else if (!holdingPose) {
+            follower.manual(0, 0, 0); // still coasting: let it stop first, then hold
+        }
         long followerNs = System.nanoTime();
         follower.update();
         double followerMs = (System.nanoTime() - followerNs) / 1e6;
-        double driveInput = Math.abs(deadzone(gamepad1.left_stick_y)) + Math.abs(deadzone(gamepad1.left_stick_x))
-                + Math.abs(deadzone(gamepad1.right_stick_x));
 
         // ── Turret ───────────────────────────────────────────────────────
         Pose pose = follower.pose();
@@ -1012,7 +1047,8 @@ public class TeleMainTurret extends OpMode {
             power += kI * errInt;
 
             // Minimum power floor: stuck short of the target -> push with at least MIN_POWER.
-            if (Math.abs(err) > MIN_POWER_ERR_RAD && Math.abs(speed) < MIN_POWER_SPEED_RAD
+            // Not while shooting: this push is what threw the turret past the target after each shot (wobble).
+            if (!shooting && Math.abs(err) > MIN_POWER_ERR_RAD && Math.abs(speed) < MIN_POWER_SPEED_RAD
                     && Math.abs(power) < MIN_POWER) {
                 power = Math.signum(err) * MIN_POWER;
                 minPowerActive = true;
@@ -1068,7 +1104,9 @@ public class TeleMainTurret extends OpMode {
         flywheel.setTarget(shooterOn ? shooterTarget : 0);
         flywheel.setShooting(shooting); // R2 held = full power allowed; otherwise capped (BangBangController)
         long flyNs = System.nanoTime();
-        flywheel.update(batteryVolts); // batteryVolts was refreshed by updateVoltScale above
+        // No battery compensation for the shooter: hold power is worked out as if the battery were always
+        // NOMINAL_VOLTAGE (14 V). The battery reading still goes to the log / telemetry.
+        flywheel.update(NOMINAL_VOLTAGE);
         double flyMs = (System.nanoTime() - flyNs) / 1e6;
         double flyErr = flywheel.getError(); // + = slower than target
         boolean flywheelReady = shooterOn && Math.abs(flyErr) <= BangBangController.READY_TPS;

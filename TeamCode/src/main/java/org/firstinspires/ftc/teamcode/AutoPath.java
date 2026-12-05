@@ -96,10 +96,15 @@ public class AutoPath extends OpMode {
     // Where path 6 parks (red side). Heading 90 = what path 4 is built to end with; the robot really holds the
     // heading it had when path 4 ended. TeleMainTurret starts from here (mirrored for blue).
     public static final Pose END_POSE = p.of(10.000, 115.564, 90.0);
+    // TURRET HAND-OFF to TeleMainTurret: raw turret encoder count where homing hit the touch sensor.
+    // Static = survives from auto to TeleOp (same app run; the hub keeps the encoder count). TeleOp then
+    // skips homing and works out its angle from this. Power cycle / app restart -> false -> TeleOp homes.
+    public static int turretTouchRaw = 0;
+    public static boolean turretTouchValid = false;
 
     // ── Plan values (tune these) ─────────────────────────────────────────────
-    private static final int TURRET_SHOT1 = 3225;         // ticks from real zero, shots 1 and 2
-    private static final int TURRET_SHOT3 = 700;          // ticks from real zero, shots 3 and 4
+    private static final int TURRET_SHOT1 = 3375;         // ticks from real zero, shots 1 and 2
+    private static final int TURRET_SHOT3 = 850;          // ticks from real zero, shots 3 and 4
     private static final int TURRET_PARK = -200;          // ticks from real zero, end of auto (set during path 6)
     private static final double SHOOTER_TPS = 1150;       // flywheel ticks/s, shots 1 and 2
     private static final double SHOOTER_TPS_SHOT3 = 1100; // flywheel ticks/s, shot 3 (second last). Tune this
@@ -165,7 +170,7 @@ public class AutoPath extends OpMode {
     private enum HomeStep { SERVO_UP, SEEK_SWITCH, SERVO_DOWN, DONE }
     private static final double HOME_SERVO_UP = 0.394, HOME_SERVO_DOWN = 0.0;
     private static final double HOME_POWER = 0.6;         // + = left
-    private static final int REAL_ZERO_TICKS_FROM_HOME = -254;
+    private static final int REAL_ZERO_TICKS_FROM_HOME = -155; // same as TeleOp
     private static final double HOME_SERVO_MS = 300;
     private static final double HOME_TIMEOUT_S = 5.0;
 
@@ -253,6 +258,7 @@ public class AutoPath extends OpMode {
         turret.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         turret.setPower(0);
         zeroRaw = turret.getCurrentPosition(); // fallback only (homing failed): INIT spot = 0
+        turretTouchValid = false;              // new auto: nothing to hand to TeleOp until homing hits the sensor
         homeServo = hardwareMap.get(Servo.class, "homeservo");
         homeTouch = hardwareMap.get(TouchSensor.class, "touch");
 
@@ -588,7 +594,9 @@ public class AutoPath extends OpMode {
                 return 0;
             case SEEK_SWITCH:
                 if (homeTouch.isPressed()) {
-                    zeroRaw = turret.getCurrentPosition() + REAL_ZERO_TICKS_FROM_HOME; // sensor spot = 254 from real zero
+                    zeroRaw = turret.getCurrentPosition() + REAL_ZERO_TICKS_FROM_HOME; // sensor spot = 404 from real zero
+                    turretTouchRaw = turret.getCurrentPosition(); // handed to TeleOp (no re-homing there)
+                    turretTouchValid = true;
                     nextHomeStep(HomeStep.SERVO_DOWN);
                     return 0;
                 }
@@ -742,11 +750,11 @@ public class AutoPath extends OpMode {
         }
 
         public Path line5(double h) { // starts where backUp ends
-            return line(p.of(52.000, 127.566 - BACK_UP_IN, 0.0), p.of(52.000, 132.000, 0.0)).constant(h);
+            return line(p.of(52.000, 127.566 - BACK_UP_IN, 0.0), p.of(52.000, 130.000, 0.0)).constant(h);
         }
 
         public Path line6(double h) {
-            return line(p.of(52.000, 131.000, 0.0), p.of(END_POSE.x(), END_POSE.y(), 0.0)).constant(h);
+            return line(p.of(52.000, 130.000, 0.0), p.of(END_POSE.x(), END_POSE.y(), 0.0)).constant(h);
         }
 
         public Paths() {
