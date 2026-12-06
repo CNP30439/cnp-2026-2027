@@ -326,9 +326,9 @@ public class TeleMainTurret extends OpMode {
 
     // BLUE preset 1.
     private static final double[][] BLUE1_AIM_ZONES = {
-            { -10,   0,  5.5},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
-            { -30, -10,  5.5},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
-            {-999, -30,  5},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
+            { -10,   0,  3.5},   // 0-10 in LEFT          -> 2 + 3 = 5 deg left
+            { -30, -10,  3.5},   // 10-30 in LEFT         -> 2 + 2 = 4 deg left
+            {-999, -30,  4},   // more than 30 in LEFT  -> 2 + 1 = 3 deg left
             {23, 28,  3.0},   // right side            -> 2 deg left, keep last
             {28, 999, 3},
             {0, 23, 1}
@@ -1234,6 +1234,19 @@ public class TeleMainTurret extends OpMode {
                 rightIn, alliance == Alliance.RED ? 0 : 1, presetIndex);
 
         // ── Telemetry ────────────────────────────────────────────────────
+
+        telemetry.addData("Pose", "x=%.1f y=%.1f h=%.1f deg",
+                pose.x(), pose.y(), Math.toDegrees(pose.heading()));
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
+        telemetry.addLine("");
         telemetry.addData("Laptop link", link.status());
         telemetry.addData("BB speed", "used %.0f (%s)  1-loop %.0f  100ms %.0f  over %.1f ms",
                 flywheel.getVelocity(), flywheel.isShooting() ? "1-loop" : "100ms",
@@ -1276,12 +1289,11 @@ public class TeleMainTurret extends OpMode {
         telemetry.addData("Flower", flowerUp ? "UP" : "DOWN");
         telemetry.addLine("---");
         telemetry.addData("Alliance / preset", "%s #%d  goal=(%.0f, %.0f)", alliance, presetIndex, g[0], g[1]);
-        telemetry.addData("Pose", "x=%.1f y=%.1f h=%.1f deg",
-                pose.x(), pose.y(), Math.toDegrees(pose.heading()));
-        telemetry.addData("Distance to goal", "%.1f in (from the turret)", shotDist);
         telemetry.addData("Goal side", "%.1f in %s of goal  %s zone row=%s  offset=%.1f deg",
                 Math.abs(rightIn), rightIn >= 0 ? "RIGHT" : "LEFT", alliance,
                 zoneIdx >= 0 ? String.valueOf(zoneIdx + 1) : "none(default)", Math.toDegrees(sideOffset));
+        telemetry.addData("Distance to goal", "%.1f in (from the turret)", shotDist);
+
         telemetry.addData("TURRET", turretKilled ? "KILLED (no power)"
                 : (aimOn ? "AIM ON" : "AIM OFF (parked)"));
         telemetry.addData("Turret homing", "%s%s", homeStep,

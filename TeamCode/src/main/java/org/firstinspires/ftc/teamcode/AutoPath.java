@@ -104,7 +104,7 @@ public class AutoPath extends OpMode {
 
     // ── Plan values (tune these) ─────────────────────────────────────────────
     private static final int TURRET_SHOT1 = 3375;         // ticks from real zero, shots 1 and 2
-    private static final int TURRET_SHOT3 = 850;          // ticks from real zero, shots 3 and 4
+    private static final int TURRET_SHOT3 = 740;          // ticks from real zero, shots 3 and 4
     private static final int TURRET_PARK = -200;          // ticks from real zero, end of auto (set during path 6)
     private static final double SHOOTER_TPS = 1150;       // flywheel ticks/s, shots 1 and 2
     private static final double SHOOTER_TPS_SHOT3 = 1100; // flywheel ticks/s, shot 3 (second last). Tune this
@@ -750,11 +750,11 @@ public class AutoPath extends OpMode {
         }
 
         public Path line5(double h) { // starts where backUp ends
-            return line(p.of(52.000, 127.566 - BACK_UP_IN, 0.0), p.of(52.000, 130.000, 0.0)).constant(h);
+            return line(p.of(52.000, 127.566 - BACK_UP_IN, 0.0), p.of(52.000, 131.00, 0.0)).constant(h);
         }
 
         public Path line6(double h) {
-            return line(p.of(52.000, 130.000, 0.0), p.of(END_POSE.x(), END_POSE.y(), 0.0)).constant(h);
+            return line(p.of(52.000, 131.00, 0.0), p.of(END_POSE.x(), END_POSE.y(), 0.0)).constant(h);
         }
 
         public Paths() {
